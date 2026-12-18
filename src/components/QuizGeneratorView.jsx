@@ -1,0 +1,434 @@
+import {
+  AlertCircle,
+  CheckCircle2,
+  FileText,
+  Play,
+  RefreshCw,
+  Sliders,
+  Sparkles,
+  Upload,
+} from 'lucide-react';
+import { useState } from 'react';
+import { QUESTION_TYPE_LABELS } from '../utils/formatters.js';
+
+const ALL_TYPES = ['mcq', 'fill_blank', 'true_false', 'direct', 'match'];
+const DIFFICULTIES = [
+  { id: 'easy', label: 'Easy', desc: 'Direct concepts & basic recall' },
+  { id: 'medium', label: 'Medium', desc: 'Balanced dates, people & facts' },
+  { id: 'hard', label: 'Hard', desc: 'Detailed synthesis & closer options' },
+];
+
+export default function QuizGeneratorView({
+  pdfs,
+  selectedPdfId,
+  onSelectPdfId,
+  onUploadPdf,
+  onGenerateQuiz,
+  onStartQuiz,
+  onNavigateLibrary,
+}) {
+  const selectedPdf = pdfs.find((p) => p.id === selectedPdfId) || pdfs[0] || null;
+  const defaultTitle = selectedPdf ? `${selectedPdf.name.replace(/\.pdf$/i, '')} — Practice Quiz` : '';
+
+  const [customTitle, setCustomTitle] = useState(null);
+  const [questionCount, setQuestionCount] = useState(10);
+  const [selectedTypes, setSelectedTypes] = useState(['mcq', 'fill_blank', 'true_false', 'direct', 'match']);
+  const [difficulty, setDifficulty] = useState('medium');
+  const [mode, setMode] = useState('exam');
+  const [showTextPreview, setShowTextPreview] = useState(false);
+
+  const [generatedResult, setGeneratedResult] = useState(null);
+  const [usedSignatures, setUsedSignatures] = useState([]);
+  const [errorMsg, setErrorMsg] = useState('');
+
+  const title = customTitle !== null ? customTitle : defaultTitle;
+
+  const handleChangePdf = (newId) => {
+    onSelectPdfId(newId);
+    setCustomTitle(null);
+    setGeneratedResult(null);
+    setUsedSignatures([]);
+    setErrorMsg('');
+  };
+
+  const toggleType = (typeId) => {
+    setSelectedTypes((prev) =>
+      prev.includes(typeId) ? prev.filter((t) => t !== typeId) : [...prev, typeId]
+    );
+  };
+
+  const handleGenerate = async (isRegenerate = false) => {
+    setErrorMsg('');
+    if (!selectedPdf) {
+      setErrorMsg('Please upload or select a PDF first.');
+      return;
+    }
+    if (selectedTypes.length === 0) {
+      setErrorMsg('Select at least one question type.');
+      return;
+    }
+
+    const excludeList = isRegenerate ? usedSignatures : [];
+    const result = await onGenerateQuiz({
+      pdf: selectedPdf,
+      title: title.trim() || `${selectedPdf.name.replace(/\.pdf$/i, '')} Quiz`,
+      questionCount: Math.max(1, Math.min(50, Number(questionCount) || 10)),
+      questionTypes: selectedTypes,
+      difficulty,
+      excludeSignatures: excludeList,
+    });
+
+    if (result.quiz) {
+      setGeneratedResult(result);
+      const newSigs = result.quiz.questions.map((q) => q.factSignature).filter(Boolean);
+      setUsedSignatures((prev) => (isRegenerate ? [...prev, ...newSigs] : newSigs));
+    } else {
+      setGeneratedResult(result);
+      if (isRegenerate && excludeList.length > 0) {
+        // If all unique facts were exhausted, notify user cleanly
+        setErrorMsg(
+          'All distinct factual items for these settings were already used in the previous set. Click "Generate Quiz" again to reshuffle from the full PDF, or enable more question types.'
+        );
+        setUsedSignatures([]);
+      }
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-xl font-bold text-slate-900">Quiz Generator</h1>
+        <p className="text-sm text-slate-600">
+          Configure question types, difficulty, and mode to generate exam-style questions strictly from your PDF.
+        </p>
+      </div>
+
+      {pdfs.length === 0 ? (
+        <div className="rounded-xl border border-slate-200 bg-white p-8 text-center">
+          <FileText className="mx-auto h-10 w-10 text-slate-300" />
+          <h2 className="mt-3 text-base font-semibold text-slate-900">No PDFs Available</h2>
+          <p className="mt-1 text-sm text-slate-600">
+            Upload a text-based PDF first to extract study content and generate questions.
+          </p>
+          <div className="mt-4 flex justify-center gap-3">
+            <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700">
+              <Upload className="h-4 w-4" />
+              Upload PDF Now
+              <input
+                type="file"
+                accept=".pdf,application/pdf"
+                className="hidden"
+                onChange={async (e) => {
+                  const f = e.target.files?.[0];
+                  if (f) await onUploadPdf(f);
+                  e.target.value = '';
+                }}
+              />
+            </label>
+            <button
+              type="button"
+              onClick={onNavigateLibrary}
+              className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+            >
+              Open PDF Library
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+          {/* Configuration Form */}
+          <div className="space-y-5 rounded-xl border border-slate-200 bg-white p-5 lg:col-span-2">
+            <div className="flex items-center gap-2 border-b border-slate-100 pb-3">
+              <Sliders className="h-4 w-4 text-indigo-600" />
+              <h2 className="text-base font-semibold text-slate-900">Quiz Configuration</h2>
+            </div>
+
+            {/* PDF Selection */}
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 uppercase">
+                1. Source PDF Document
+              </label>
+              <div className="mt-1.5 flex flex-col gap-2 sm:flex-row sm:items-center">
+                <select
+                  value={selectedPdf?.id || ''}
+                  onChange={(e) => handleChangePdf(e.target.value)}
+                  className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
+                >
+                  {pdfs.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({p.pageCount} pages, {p.wordCount.toLocaleString()} words)
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => setShowTextPreview((v) => !v)}
+                  className="shrink-0 rounded-lg border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  {showTextPreview ? 'Hide Text Preview' : 'Preview Extracted Text'}
+                </button>
+              </div>
+
+              {showTextPreview && selectedPdf && (
+                <div className="custom-scrollbar mt-3 max-h-48 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs leading-relaxed whitespace-pre-wrap text-slate-700">
+                  {selectedPdf.fullText.slice(0, 3500)}
+                  {selectedPdf.fullText.length > 3500 ? '\n\n... (Open PDF Library to browse all pages)' : ''}
+                </div>
+              )}
+            </div>
+
+            {/* Quiz Title & Count */}
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-semibold text-slate-700 uppercase">
+                  2. Quiz Title
+                </label>
+                <input
+                  type="text"
+                  value={title}
+                  onChange={(e) => setCustomTitle(e.target.value)}
+                  placeholder="Enter a title for this quiz"
+                  className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 uppercase">
+                  Number of Questions
+                </label>
+                <div className="mt-1.5 flex items-center gap-2">
+                  <input
+                    type="number"
+                    min={1}
+                    max={50}
+                    value={questionCount}
+                    onChange={(e) => setQuestionCount(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Question Types */}
+            <div>
+              <div className="flex items-center justify-between">
+                <label className="block text-xs font-semibold text-slate-700 uppercase">
+                  3. Question Types
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setSelectedTypes(ALL_TYPES)}
+                  className="text-xs font-medium text-indigo-600 hover:text-indigo-700"
+                >
+                  Select All
+                </button>
+              </div>
+              <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2 md:grid-cols-3">
+                {ALL_TYPES.map((typeId) => {
+                  const checked = selectedTypes.includes(typeId);
+                  return (
+                    <label
+                      key={typeId}
+                      className={`flex cursor-pointer items-center gap-2.5 rounded-lg border px-3 py-2.5 text-sm transition-colors ${
+                        checked
+                          ? 'border-indigo-500 bg-indigo-50/70 text-indigo-900'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleType(typeId)}
+                        className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                      />
+                      <span className="font-medium">{QUESTION_TYPE_LABELS[typeId]}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Difficulty & Mode */}
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 uppercase">
+                  4. Difficulty Level
+                </label>
+                <div className="mt-2 grid grid-cols-3 gap-2">
+                  {DIFFICULTIES.map((d) => (
+                    <button
+                      key={d.id}
+                      type="button"
+                      onClick={() => setDifficulty(d.id)}
+                      className={`rounded-lg border px-2.5 py-2 text-center text-xs font-semibold transition-colors ${
+                        difficulty === d.id
+                          ? 'border-indigo-600 bg-indigo-600 text-white'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                      title={d.desc}
+                    >
+                      {d.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 uppercase">
+                  5. Quiz Mode
+                </label>
+                <div className="mt-2 grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setMode('exam')}
+                    className={`rounded-lg border px-3 py-2 text-xs font-semibold transition-colors ${
+                      mode === 'exam'
+                        ? 'border-slate-900 bg-slate-900 text-white'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    Exam Mode
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMode('practice')}
+                    className={`rounded-lg border px-3 py-2 text-xs font-semibold transition-colors ${
+                      mode === 'practice'
+                        ? 'border-emerald-600 bg-emerald-600 text-white'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    Practice Mode
+                  </button>
+                </div>
+                <p className="mt-1 text-[11px] text-slate-500">
+                  {mode === 'exam'
+                    ? 'Answers stay hidden until you submit the quiz.'
+                    : 'Allows checking each answer immediately with explanations.'}
+                </p>
+              </div>
+            </div>
+
+            {errorMsg && (
+              <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-800">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{errorMsg}</span>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-3 border-t border-slate-100 pt-4">
+              <button
+                type="button"
+                onClick={() => handleGenerate(false)}
+                className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700"
+              >
+                <Sparkles className="h-4 w-4" />
+                Generate Quiz
+              </button>
+
+              {generatedResult?.quiz && (
+                <button
+                  type="button"
+                  onClick={() => handleGenerate(true)}
+                  className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  <RefreshCw className="h-4 w-4" />
+                  Generate New Set
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Right Panel: Extracted Facts & Output Summary */}
+          <div className="space-y-4">
+            {selectedPdf && (
+              <div className="rounded-xl border border-slate-200 bg-white p-5">
+                <h3 className="text-sm font-semibold text-slate-900">Detected Study Material</h3>
+                <p className="mt-0.5 truncate text-xs text-slate-500">{selectedPdf.name}</p>
+                <div className="mt-3 space-y-2 text-xs">
+                  <div className="flex justify-between rounded-md bg-slate-50 px-3 py-1.5">
+                    <span className="text-slate-600">Quality Factual Sentences</span>
+                    <span className="font-semibold text-slate-900">
+                      {selectedPdf.stats?.qualitySentences ?? '—'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between rounded-md bg-slate-50 px-3 py-1.5">
+                    <span className="text-slate-600">Definitions & Terms</span>
+                    <span className="font-semibold text-slate-900">
+                      {selectedPdf.stats?.definitionsCount ?? 0}
+                    </span>
+                  </div>
+                  <div className="flex justify-between rounded-md bg-slate-50 px-3 py-1.5">
+                    <span className="text-slate-600">Dates & Events</span>
+                    <span className="font-semibold text-slate-900">
+                      {selectedPdf.stats?.datesCount ?? 0}
+                    </span>
+                  </div>
+                  <div className="flex justify-between rounded-md bg-slate-50 px-3 py-1.5">
+                    <span className="text-slate-600">People & Attributions</span>
+                    <span className="font-semibold text-slate-900">
+                      {selectedPdf.stats?.peopleCount ?? 0}
+                    </span>
+                  </div>
+                  <div className="flex justify-between rounded-md bg-slate-50 px-3 py-1.5">
+                    <span className="text-slate-600">Places & Capitals</span>
+                    <span className="font-semibold text-slate-900">
+                      {selectedPdf.stats?.placesCount ?? 0}
+                    </span>
+                  </div>
+                  <div className="flex justify-between rounded-md bg-slate-50 px-3 py-1.5">
+                    <span className="text-slate-600">Quantities & Functions</span>
+                    <span className="font-semibold text-slate-900">
+                      {(selectedPdf.stats?.quantitiesCount ?? 0) +
+                        (selectedPdf.stats?.functionsCount ?? 0)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {generatedResult && (
+              <div className="rounded-xl border border-slate-200 bg-white p-5">
+                {generatedResult.quiz ? (
+                  <>
+                    <div className="flex items-center gap-2 text-emerald-700">
+                      <CheckCircle2 className="h-5 w-5" />
+                      <h3 className="text-sm font-bold">
+                        Quiz Ready ({generatedResult.quiz.questions.length} Questions)
+                      </h3>
+                    </div>
+                    <p className="mt-1 text-xs text-slate-600">
+                      Saved to My Quizzes. Launch it now or generate another question set.
+                    </p>
+
+                    {generatedResult.warnings?.length > 0 && (
+                      <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-xs text-amber-800">
+                        {generatedResult.warnings.map((w, idx) => (
+                          <p key={idx}>{w}</p>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="mt-4 flex flex-col gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onStartQuiz(generatedResult.quiz, mode)}
+                        className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700"
+                      >
+                        <Play className="h-4 w-4" />
+                        Start {mode === 'practice' ? 'Practice' : 'Exam'} Quiz
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+                    {generatedResult.warnings?.[0] || 'No valid questions could be generated.'}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
