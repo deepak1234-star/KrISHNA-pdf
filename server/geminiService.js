@@ -164,12 +164,19 @@ function redactSecrets(text) {
 }
 
 function parseRetryAfterMs(rawMsg) {
-  const secMatch = String(rawMsg || '').match(/retry in\s+(?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)s/i);
-  if (!secMatch) return null;
-  const hrs = Number.parseFloat(secMatch[1] || '0');
-  const mins = Number.parseFloat(secMatch[2] || '0');
-  const secs = Number.parseFloat(secMatch[3] || '0');
-  return Math.round((hrs * 3600 + mins * 60 + secs) * 1000);
+  const txt = String(rawMsg || '');
+  const secMatch = txt.match(/retry in\s+(?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)s/i);
+  if (secMatch) {
+    const hrs = Number.parseFloat(secMatch[1] || '0');
+    const mins = Number.parseFloat(secMatch[2] || '0');
+    const secs = Number.parseFloat(secMatch[3] || '0');
+    return Math.round((hrs * 3600 + mins * 60 + secs) * 1000);
+  }
+  const detailMatch = txt.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
+  if (detailMatch) {
+    return Math.round(Number.parseFloat(detailMatch[1]) * 1000);
+  }
+  return null;
 }
 
 export function classifyGeminiError(err) {
@@ -219,7 +226,9 @@ export function classifyGeminiError(err) {
 
     if (isDaily) {
       const limitMatch = rawMsg.match(/limit:\s*(\d+)/i);
-      const retryStrMatch = rawMsg.match(/retry in\s+([^\s.\n]+)/i);
+      const retryStrMatch = rawMsg.match(
+        /retry in\s+((?:\d+h)?(?:\d+m)?\d+(?:\.\d+)?s)/i
+      );
       const limitNote = limitMatch ? ` (${limitMatch[1]} requests/day limit)` : '';
       const resetNote = retryStrMatch ? ` Retry in ${retryStrMatch[1]}.` : '';
       return {
@@ -343,8 +352,14 @@ async function callGeminiWithRetry(fn) {
       clearTimeout(timer);
       lastErr = err;
       if (attempt < MAX_RETRIES && isRetryableError(err)) {
-        const delayMs = 900 * Math.pow(2, attempt) + Math.floor(Math.random() * 350);
-        await sleep(delayMs);
+        const classified = classifyGeminiError(err);
+        const hintMs =
+          typeof classified.retryAfterMs === 'number' && classified.retryAfterMs <= 18000
+            ? classified.retryAfterMs
+            : 0;
+        const baseBackoff = 900 * Math.pow(2, attempt);
+        const jitter = Math.floor(Math.random() * 400);
+        await sleep(Math.max(baseBackoff, hintMs) + jitter);
         continue;
       }
       break;

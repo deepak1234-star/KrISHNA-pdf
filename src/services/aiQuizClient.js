@@ -133,6 +133,43 @@ export function buildOverlappingPageChunks(pages, maxCharsPerChunk = 10000) {
   return buildPageChunks(pages, maxCharsPerChunk, 1);
 }
 
+/**
+ * Partition readable PDF pages into up to 4 balanced overlapping sections
+ * so multi-page documents achieve full coverage without unnecessary API fan-out.
+ */
+export function buildFourSectionChunks(pages) {
+  const nonEmptyPages = (pages || []).filter((p) => p?.text && p.text.trim().length > 0);
+  if (nonEmptyPages.length === 0) return [];
+  const totalChars = nonEmptyPages.reduce((sum, p) => sum + p.text.trim().length, 0);
+  const avgPageChars = Math.ceil(totalChars / nonEmptyPages.length);
+  const targetChars = Math.min(
+    14000,
+    Math.max(8500, Math.ceil(totalChars / 4) + avgPageChars + 200)
+  );
+  return buildOverlappingPageChunks(nonEmptyPages, targetChars);
+}
+
+const activeGenerationKeys = new Set();
+let geminiSchedulerChain = Promise.resolve();
+let lastScheduledCallAt = 0;
+
+async function scheduleGeminiCall(fn, minSpacingMs = 0) {
+  const run = async () => {
+    if (minSpacingMs > 0 && lastScheduledCallAt > 0) {
+      const waitMs = minSpacingMs - (Date.now() - lastScheduledCallAt);
+      if (waitMs > 0) await sleep(waitMs);
+    }
+    try {
+      return await fn();
+    } finally {
+      lastScheduledCallAt = Date.now();
+    }
+  };
+  const next = geminiSchedulerChain.then(run, run);
+  geminiSchedulerChain = next.catch(() => {});
+  return next;
+}
+
 async function postApiWithTimeout(payload, timeoutMs = 58000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -167,13 +204,18 @@ async function postApiWithTimeout(payload, timeoutMs = 58000) {
 
 async function postWithRetry(
   payload,
-  { maxRetries = MAX_CLIENT_RETRIES, retryDelayMs = DEFAULT_RETRY_DELAY_MS, onRateLimit = null } = {}
+  {
+    maxRetries = MAX_CLIENT_RETRIES,
+    retryDelayMs = DEFAULT_RETRY_DELAY_MS,
+    minSpacingMs = 0,
+    onRateLimit = null,
+  } = {}
 ) {
   let lastErr;
   const maxAllowed = Math.max(maxRetries, IS_VITEST ? maxRetries : 3);
   for (let attempt = 0; attempt <= maxAllowed; attempt++) {
     try {
-      return await postApiWithTimeout(payload);
+      return await scheduleGeminiCall(() => postApiWithTimeout(payload), minSpacingMs);
     } catch (err) {
       lastErr = err;
       const isRateLimit =
@@ -183,14 +225,16 @@ async function postWithRetry(
       const effectiveLimit = isRateLimit ? maxAllowed : maxRetries;
       if (attempt < effectiveLimit && isRetryableClientError(err)) {
         const parsedHint =
-          typeof err?.retryAfterMs === 'number' && err.retryAfterMs > 0 && err.retryAfterMs <= 25000
+          typeof err?.retryAfterMs === 'number' && err.retryAfterMs > 0 && err.retryAfterMs <= 45000
             ? err.retryAfterMs
             : null;
-        const delay = isRateLimit
-          ? IS_VITEST
+        const jitter = IS_VITEST || retryDelayMs <= 50 ? 0 : Math.floor(Math.random() * 600);
+        const baseDelay = isRateLimit
+          ? IS_VITEST || retryDelayMs <= 50
             ? retryDelayMs
-            : Math.min(18000, parsedHint || 4000 * Math.pow(2, attempt))
+            : Math.min(45000, Math.max(4000 * Math.pow(2, attempt), parsedHint || 0))
           : retryDelayMs * Math.pow(2, attempt);
+        const delay = baseDelay + jitter;
         if (isRateLimit && typeof onRateLimit === 'function') {
           onRateLimit(delay, attempt + 1, err?.code);
         }
@@ -342,7 +386,7 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
     throw new Error('Select at least one supported question type (MCQ, Match the Following, or True/False).');
   }
 
-  const allChunks = buildOverlappingPageChunks(pages, 3800);
+  const allChunks = buildFourSectionChunks(pages);
   const totalPagesCount = totalPdfPages || Math.max(pages?.length || 0, ...pages.map((p) => p.pageNumber || 0), 0);
 
   if (allChunks.length === 0) {
@@ -362,6 +406,17 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
     };
   }
 
+  const concurrencyKey = `${pdfId || pdfName}:${difficulty}:${filteredTypes.slice().sort().join(',')}:${questionCount}`;
+  if (activeGenerationKeys.has(concurrencyKey)) {
+    const dupErr = new Error(
+      'A quiz generation session for this PDF and configuration is already running. Please wait for it to finish.'
+    );
+    dupErr.code = 'CONCURRENT_SESSION';
+    throw dupErr;
+  }
+  activeGenerationKeys.add(concurrencyKey);
+
+  try {
   let rpmCooldownActive = false;
   let collected = Array.isArray(resumeSession?.collectedQuestions)
     ? [...resumeSession.collectedQuestions]
@@ -370,10 +425,12 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
   const seenTokenSets = collected.map((q) => questionFingerprintTokens(q));
   const avoidQuestions = [...excludeQuestions, ...collected.map((q) => q.question)];
   let currentBatchRef = resumeSession?.batchNumber || 0;
+  const minSpacingMs = IS_VITEST || retryDelayMs <= 50 ? 0 : 900;
 
   const retryOpts = {
     maxRetries,
     retryDelayMs,
+    minSpacingMs,
     onRateLimit: (delayMs) => {
       rpmCooldownActive = true;
       emitProgress({
@@ -394,18 +451,22 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
   let knowledgeFacts = Array.isArray(resumeSession?.knowledgeFacts)
     ? [...resumeSession.knowledgeFacts]
     : [];
-  let startAnalysisChunkIdx = resumeSession?.analyzedChunksDone || 0;
+  const docSignature = `${pages.length}:${pages.reduce((s, p) => s + (p.text?.length || 0), 0)}`;
 
-  // Reuse cached knowledge index for identical PDF word/page signature when starting fresh
-  if (!resumeSession && pdfId) {
+  // Reuse cached complete or partial knowledge index for identical PDF signature to skip already-completed chunks
+  if (pdfId) {
     try {
       const cached = await getKnowledgeCache(pdfId);
-      const docSignature = `${pages.length}:${pages.reduce((s, p) => s + (p.text?.length || 0), 0)}`;
-      if (cached && cached.docSignature === docSignature && Array.isArray(cached.facts) && cached.facts.length > 0) {
-        knowledgeSections = cached.sections || [];
-        knowledgeFacts = cached.facts;
-        for (const pNum of cached.analyzedPages || []) analyzedPageSet.add(pNum);
-        startAnalysisChunkIdx = allChunks.length;
+      if (cached && cached.docSignature === docSignature) {
+        if (knowledgeSections.length === 0 && Array.isArray(cached.sections)) {
+          knowledgeSections = [...cached.sections];
+        }
+        if (Array.isArray(cached.facts) && cached.facts.length > 0) {
+          knowledgeFacts = dedupeKnowledgeFacts([...knowledgeFacts, ...cached.facts]);
+        }
+        for (const pNum of cached.analyzedPages || []) {
+          analyzedPageSet.add(pNum);
+        }
       }
     } catch {
       // Cache read failure is non-fatal
@@ -425,7 +486,7 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
         validCount: payload.validCount ?? 0,
         remainingCount: Math.max(0, questionCount - (payload.validCount ?? 0)),
         batchNumber: payload.batchNumber ?? 0,
-        currentChunk: payload.currentChunk ?? startAnalysisChunkIdx,
+        currentChunk: payload.currentChunk ?? analyzedPageSet.size,
         totalChunks: allChunks.length,
         generatedSoFar: payload.validCount ?? 0,
         knowledgeFactsCount: knowledgeFacts.length,
@@ -435,9 +496,13 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
     }
   };
 
-  // STAGE B & C — Full-document overlapping chunk analysis (every readable chunk)
-  for (let idx = startAnalysisChunkIdx; idx < allChunks.length; idx++) {
+  // STAGE B & C — Full-document overlapping 4-section chunk analysis (resumes only unfinished sections)
+  for (let idx = 0; idx < allChunks.length; idx++) {
     const chunkPages = allChunks[idx];
+    const alreadyCovered = chunkPages.every((p) => analyzedPageSet.has(p.pageNumber));
+    if (alreadyCovered && knowledgeFacts.length > 0) {
+      continue;
+    }
     const pageStart = chunkPages[0].pageNumber;
     const pageEnd = chunkPages[chunkPages.length - 1].pageNumber;
     const label = pageStart === pageEnd ? `Page ${pageStart}` : `Pages ${pageStart}–${pageEnd}`;
@@ -469,6 +534,20 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
         analyzedPageSet.add(p.pageNumber);
       }
 
+      if (pdfId && knowledgeFacts.length > 0) {
+        try {
+          await saveKnowledgeCache(pdfId, {
+            docSignature,
+            complete: false,
+            sections: knowledgeSections,
+            facts: knowledgeFacts,
+            analyzedPages: Array.from(analyzedPageSet),
+          });
+        } catch {
+          // Non-fatal
+        }
+      }
+
       try {
         await saveGenerationSession({
           id: sessionId,
@@ -491,7 +570,6 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
         // Non-fatal session persistence error
       }
     } catch (analysisErr) {
-      // Save progress so far before surfacing unrecoverable failure
       try {
         await saveGenerationSession({
           id: sessionId,
@@ -518,17 +596,18 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
         `Document analysis interrupted on section ${idx + 1}/${allChunks.length}: ${analysisErr.message}`
       );
       wrapped.code = analysisErr.code || 'ANALYSIS_ERROR';
+      wrapped.retryable = analysisErr.retryable;
       wrapped.sessionId = sessionId;
       throw wrapped;
     }
   }
 
-  // Persist Document Knowledge Index cache for future reuse on this PDF
+  // Mark Document Knowledge Index complete in IndexedDB for future zero-cost reuse
   if (pdfId && knowledgeFacts.length > 0) {
     try {
-      const docSignature = `${pages.length}:${pages.reduce((s, p) => s + (p.text?.length || 0), 0)}`;
       await saveKnowledgeCache(pdfId, {
         docSignature,
+        complete: true,
         sections: knowledgeSections,
         facts: knowledgeFacts,
         analyzedPages: Array.from(analyzedPageSet),
@@ -879,4 +958,7 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
     discardedByVerification,
     batchesRun: batchNumber,
   };
+  } finally {
+    activeGenerationKeys.delete(concurrencyKey);
+  }
 }

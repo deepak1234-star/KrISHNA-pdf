@@ -4,7 +4,11 @@ import { pathToFileURL } from 'node:url';
 import { PDFDocument, StandardFonts } from 'pdf-lib';
 import * as pdfjsLib from 'pdfjs-dist';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { generateAiQuizFromPages, buildOverlappingPageChunks } from '../services/aiQuizClient.js';
+import {
+  buildFourSectionChunks,
+  buildOverlappingPageChunks,
+  generateAiQuizFromPages,
+} from '../services/aiQuizClient.js';
 import {
   getGenerationSession,
   getKnowledgeCache,
@@ -394,6 +398,97 @@ describe('Full Document Coverage, Exact Question Counts (10/20/40/50) & Batch Re
       expect(partial.shortfallReason).toContain('daily request quota exhausted');
       const saved = await getGenerationSession(partial.sessionId);
       expect(saved?.collectedQuestions).toHaveLength(partial.questions.length);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('partitions multi-page PDFs into 4 balanced overlapping sections, blocks duplicate concurrent runs, and resumes only unfinished analysis sections', async () => {
+    const pages = Array.from({ length: 12 }, (_, idx) => ({
+      pageNumber: idx + 1,
+      text: `Section content for page ${idx + 1}. `.repeat(100), // ~2,600 chars/page -> ~31,200 chars
+    }));
+    const sections = buildFourSectionChunks(pages);
+    expect(sections.length).toBeGreaterThanOrEqual(3);
+    expect(sections.length).toBeLessThanOrEqual(5);
+    const covered = new Set(sections.flat().map((p) => p.pageNumber));
+    expect(covered.size).toBe(12);
+
+    const origFetch = globalThis.fetch;
+    try {
+      const { mockFetch } = makeMockFetchForPages(pages);
+      const analyzedChunksHistory = [];
+      let failChunk2 = true;
+
+      globalThis.fetch = async (url, init) => {
+        const body = JSON.parse(init.body);
+        if (body.action === 'analyze_chunk') {
+          analyzedChunksHistory.push(body.pages.map((p) => p.pageNumber));
+          if (failChunk2 && body.chunkIndex === 2) {
+            return new Response(
+              JSON.stringify({
+                ok: false,
+                code: 'QUOTA_EXHAUSTED_DAILY',
+                retryable: false,
+                message: 'Simulated daily quota failure on section 2.',
+              }),
+              { status: 429, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+        }
+        return mockFetch(url, init);
+      };
+
+      // Concurrent session check on two simultaneous runs with identical PDF & config
+      let interruptedSessionId = null;
+      const slowFirstRun = generateAiQuizFromPages(pages, {
+        pdfId: 'pdf_concurrent_test',
+        totalPdfPages: 12,
+        questionCount: 10,
+        questionTypes: ['mcq'],
+        difficulty: 'hard',
+        retryDelayMs: 5,
+      }).catch((err) => {
+        interruptedSessionId = err.sessionId;
+        return err;
+      });
+
+      await expect(
+        generateAiQuizFromPages(pages, {
+          pdfId: 'pdf_concurrent_test',
+          totalPdfPages: 12,
+          questionCount: 10,
+          questionTypes: ['mcq'],
+          difficulty: 'hard',
+          retryDelayMs: 5,
+        })
+      ).rejects.toThrow(/already running/i);
+
+      const firstOutcome = await slowFirstRun;
+      expect(firstOutcome.code).toBe('QUOTA_EXHAUSTED_DAILY');
+      expect(interruptedSessionId).toBeTruthy();
+
+      // Resume after clearing fault -> Section 1 (already persisted in knowledge_index) MUST NOT be re-analyzed!
+      const callsBeforeResume = analyzedChunksHistory.length;
+      expect(callsBeforeResume).toBe(2); // Section 1 ok + Section 2 failed
+      failChunk2 = false;
+
+      const resumedSession = await getGenerationSession(interruptedSessionId);
+      const finalOut = await generateAiQuizFromPages(pages, {
+        pdfId: 'pdf_concurrent_test',
+        totalPdfPages: 12,
+        questionCount: 10,
+        questionTypes: ['mcq'],
+        difficulty: 'hard',
+        resumeSession: resumedSession,
+        retryDelayMs: 5,
+      });
+
+      expect(finalOut.questions).toHaveLength(10);
+      // Total extra analyze_chunk calls = remaining unfinished sections only (Section 1 was skipped cleanly!)
+      const extraAnalyzeCalls = analyzedChunksHistory.slice(callsBeforeResume);
+      expect(extraAnalyzeCalls.length).toBe(sections.length - 1);
+      expect(extraAnalyzeCalls[0]).not.toEqual(analyzedChunksHistory[0]);
     } finally {
       globalThis.fetch = origFetch;
     }
