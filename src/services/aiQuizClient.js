@@ -8,7 +8,8 @@ import {
 
 export const ALLOWED_AI_TYPES = ['mcq', 'match', 'true_false'];
 
-const DEFAULT_RETRY_DELAY_MS = import.meta.env?.VITEST ? 15 : 800;
+const IS_VITEST = Boolean(import.meta.env?.VITEST);
+const DEFAULT_RETRY_DELAY_MS = IS_VITEST ? 15 : 800;
 const MAX_CLIENT_RETRIES = 2;
 
 function sleep(ms) {
@@ -16,7 +17,7 @@ function sleep(ms) {
 }
 
 function isRetryableClientError(err) {
-  const code = err?.code || '';
+  const code = err?.code || err?.cause?.code || '';
   const status = err?.status || 0;
   return (
     status === 429 ||
@@ -27,7 +28,8 @@ function isRetryableClientError(err) {
     code === 'SERVICE_UNAVAILABLE' ||
     code === 'TIMEOUT' ||
     code === 'MALFORMED_JSON' ||
-    /network|failed to fetch|timeout|ECONNRESET/i.test(err?.message || '')
+    code === 'ECONNRESET' ||
+    /network|failed to fetch|fetch failed|timeout|ECONNRESET|socket|reset/i.test(err?.message || '')
   );
 }
 
@@ -136,16 +138,28 @@ async function postApiWithTimeout(payload, timeoutMs = 58000) {
   }
 }
 
-async function postWithRetry(payload, { maxRetries = MAX_CLIENT_RETRIES, retryDelayMs = DEFAULT_RETRY_DELAY_MS } = {}) {
+async function postWithRetry(
+  payload,
+  { maxRetries = MAX_CLIENT_RETRIES, retryDelayMs = DEFAULT_RETRY_DELAY_MS, onRateLimit = null } = {}
+) {
   let lastErr;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+  const maxAllowed = Math.max(maxRetries, IS_VITEST ? maxRetries : 3);
+  for (let attempt = 0; attempt <= maxAllowed; attempt++) {
     try {
       return await postApiWithTimeout(payload);
     } catch (err) {
       lastErr = err;
-      if (attempt < maxRetries && isRetryableClientError(err)) {
-        const factor = err?.status === 429 || err?.code === 'RATE_LIMIT' ? 2 : 1;
-        const delay = retryDelayMs * Math.pow(2, attempt) * factor;
+      const isRateLimit = err?.status === 429 || err?.code === 'RATE_LIMIT';
+      const effectiveLimit = isRateLimit ? maxAllowed : maxRetries;
+      if (attempt < effectiveLimit && isRetryableClientError(err)) {
+        const delay = isRateLimit
+          ? IS_VITEST
+            ? retryDelayMs
+            : Math.min(18000, 4000 * Math.pow(2, attempt))
+          : retryDelayMs * Math.pow(2, attempt);
+        if (isRateLimit && typeof onRateLimit === 'function') {
+          onRateLimit(delay, attempt + 1);
+        }
         await sleep(delay);
         continue;
       }
@@ -314,7 +328,28 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
     };
   }
 
-  const retryOpts = { maxRetries, retryDelayMs };
+  let rpmCooldownActive = false;
+  let collected = Array.isArray(resumeSession?.collectedQuestions)
+    ? [...resumeSession.collectedQuestions]
+    : [];
+  const seenSignatures = new Set([...excludeSignatures, ...collected.map((q) => q.factSignature).filter(Boolean)]);
+  const seenTokenSets = collected.map((q) => questionFingerprintTokens(q));
+  const avoidQuestions = [...excludeQuestions, ...collected.map((q) => q.question)];
+  let currentBatchRef = resumeSession?.batchNumber || 0;
+
+  const retryOpts = {
+    maxRetries,
+    retryDelayMs,
+    onRateLimit: (delayMs) => {
+      rpmCooldownActive = true;
+      emitProgress({
+        phase: 'rate_limit_wait',
+        batchNumber: currentBatchRef,
+        validCount: collected.length,
+        message: `Gemini API rate-limit window reached; waiting ${Math.round(delayMs / 1000)}s before retrying cleanly...`,
+      });
+    },
+  };
   const sessionId = resumeSession?.id || `gsess_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
   let activeModel = resumeSession?.model || model || null;
@@ -365,13 +400,6 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
       });
     }
   };
-
-  let collected = Array.isArray(resumeSession?.collectedQuestions)
-    ? [...resumeSession.collectedQuestions]
-    : [];
-  const seenSignatures = new Set([...excludeSignatures, ...collected.map((q) => q.factSignature).filter(Boolean)]);
-  const seenTokenSets = collected.map((q) => questionFingerprintTokens(q));
-  const avoidQuestions = [...excludeQuestions, ...collected.map((q) => q.question)];
 
   // STAGE B & C — Full-document overlapping chunk analysis (every readable chunk)
   for (let idx = startAnalysisChunkIdx; idx < allChunks.length; idx++) {
@@ -490,6 +518,9 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
   let lastTransientError = null;
 
   while (collected.length < questionCount && batchNumber < maxBatches) {
+    if (rpmCooldownActive && !IS_VITEST && retryDelayMs > 50) {
+      await sleep(1500);
+    }
     const remaining = questionCount - collected.length;
     const chunkIdx = batchNumber % allChunks.length;
     const chunkPages = allChunks[chunkIdx];
@@ -498,6 +529,7 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
     // Target 5-10 questions per batch (adaptive smaller batch if remaining <= 4 or after truncation)
     let batchTarget = remaining >= 5 ? Math.min(8, remaining + 1) : Math.min(6, remaining + 2);
     batchNumber += 1;
+    currentBatchRef = batchNumber;
 
     const pageStart = chunkPages[0].pageNumber;
     const pageEnd = chunkPages[chunkPages.length - 1].pageNumber;
