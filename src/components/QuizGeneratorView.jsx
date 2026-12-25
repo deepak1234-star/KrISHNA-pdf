@@ -1,9 +1,12 @@
 import {
   AlertCircle,
   CheckCircle2,
+  Cpu,
   FileText,
+  Loader2,
   Play,
   RefreshCw,
+  ShieldCheck,
   Sliders,
   Sparkles,
   Upload,
@@ -11,7 +14,18 @@ import {
 import { useState } from 'react';
 import { QUESTION_TYPE_LABELS } from '../utils/formatters.js';
 
-const ALL_TYPES = ['mcq', 'fill_blank', 'true_false', 'direct', 'match'];
+const RULE_TYPES = ['mcq', 'fill_blank', 'true_false', 'direct', 'match'];
+const AI_TYPES = [
+  'mcq',
+  'fill_blank',
+  'true_false',
+  'direct',
+  'match',
+  'conceptual',
+  'application',
+  'assertion_reason',
+];
+
 const DIFFICULTIES = [
   { id: 'easy', label: 'Easy', desc: 'Direct concepts & basic recall' },
   { id: 'medium', label: 'Medium', desc: 'Balanced dates, people & facts' },
@@ -26,20 +40,38 @@ export default function QuizGeneratorView({
   onGenerateQuiz,
   onStartQuiz,
   onNavigateLibrary,
+  aiStatus = { aiConfigured: false, model: null },
+  aiGenerating = false,
+  aiProgress = null,
 }) {
   const selectedPdf = pdfs.find((p) => p.id === selectedPdfId) || pdfs[0] || null;
   const defaultTitle = selectedPdf ? `${selectedPdf.name.replace(/\.pdf$/i, '')} — Practice Quiz` : '';
 
   const [customTitle, setCustomTitle] = useState(null);
   const [questionCount, setQuestionCount] = useState(10);
-  const [selectedTypes, setSelectedTypes] = useState(['mcq', 'fill_blank', 'true_false', 'direct', 'match']);
+  const [userPickedEngine, setUserPickedEngine] = useState(null);
+  const [selectedTypes, setSelectedTypes] = useState([
+    'mcq',
+    'fill_blank',
+    'true_false',
+    'direct',
+    'match',
+    'conceptual',
+  ]);
   const [difficulty, setDifficulty] = useState('medium');
   const [mode, setMode] = useState('exam');
+  const [verifyAnswers, setVerifyAnswers] = useState(true);
+  const [autoFallback, setAutoFallback] = useState(true);
   const [showTextPreview, setShowTextPreview] = useState(false);
 
   const [generatedResult, setGeneratedResult] = useState(null);
   const [usedSignatures, setUsedSignatures] = useState([]);
+  const [usedQuestions, setUsedQuestions] = useState([]);
   const [errorMsg, setErrorMsg] = useState('');
+
+  const engineMode = userPickedEngine ?? (aiStatus.aiConfigured ? 'ai' : 'rule');
+  const availableTypes = engineMode === 'ai' ? AI_TYPES : RULE_TYPES;
+  const activeTypes = selectedTypes.filter((t) => availableTypes.includes(t));
 
   const title = customTitle !== null ? customTitle : defaultTitle;
 
@@ -48,7 +80,21 @@ export default function QuizGeneratorView({
     setCustomTitle(null);
     setGeneratedResult(null);
     setUsedSignatures([]);
+    setUsedQuestions([]);
     setErrorMsg('');
+  };
+
+  const handleSwitchEngine = (nextEngine) => {
+    setUserPickedEngine(nextEngine);
+    setErrorMsg('');
+    if (nextEngine === 'ai') {
+      setSelectedTypes((prev) => (prev.length === 0 ? ['mcq', 'conceptual', 'true_false'] : prev));
+    } else {
+      setSelectedTypes((prev) => {
+        const kept = prev.filter((t) => RULE_TYPES.includes(t));
+        return kept.length > 0 ? kept : ['mcq', 'fill_blank', 'true_false'];
+      });
+    }
   };
 
   const toggleType = (typeId) => {
@@ -57,39 +103,58 @@ export default function QuizGeneratorView({
     );
   };
 
-  const handleGenerate = async (isRegenerate = false) => {
+  const runGeneration = async (targetEngine, isRegenerate = false) => {
     setErrorMsg('');
     if (!selectedPdf) {
       setErrorMsg('Please upload or select a PDF first.');
       return;
     }
-    if (selectedTypes.length === 0) {
+    const typesForRun =
+      targetEngine === 'ai'
+        ? activeTypes
+        : activeTypes.filter((t) => RULE_TYPES.includes(t));
+
+    if (typesForRun.length === 0) {
       setErrorMsg('Select at least one question type.');
       return;
     }
 
-    const excludeList = isRegenerate ? usedSignatures : [];
+    const excludeSigs = isRegenerate ? usedSignatures : [];
+    const excludeQs = isRegenerate ? usedQuestions : [];
+
     const result = await onGenerateQuiz({
       pdf: selectedPdf,
       title: title.trim() || `${selectedPdf.name.replace(/\.pdf$/i, '')} Quiz`,
       questionCount: Math.max(1, Math.min(50, Number(questionCount) || 10)),
-      questionTypes: selectedTypes,
+      questionTypes: typesForRun,
       difficulty,
-      excludeSignatures: excludeList,
+      engineMode: targetEngine,
+      verifyAnswers,
+      autoFallback,
+      excludeSignatures: excludeSigs,
+      excludeQuestions: excludeQs,
     });
 
-    if (result.quiz) {
+    if (result?.error) {
+      setErrorMsg(result.error);
+      setGeneratedResult(null);
+      return;
+    }
+
+    if (result?.quiz) {
       setGeneratedResult(result);
       const newSigs = result.quiz.questions.map((q) => q.factSignature).filter(Boolean);
+      const newQs = result.quiz.questions.map((q) => q.question).filter(Boolean);
       setUsedSignatures((prev) => (isRegenerate ? [...prev, ...newSigs] : newSigs));
+      setUsedQuestions((prev) => (isRegenerate ? [...prev, ...newQs] : newQs));
     } else {
       setGeneratedResult(result);
-      if (isRegenerate && excludeList.length > 0) {
-        // If all unique facts were exhausted, notify user cleanly
+      if (isRegenerate && excludeSigs.length > 0) {
         setErrorMsg(
-          'All distinct factual items for these settings were already used in the previous set. Click "Generate Quiz" again to reshuffle from the full PDF, or enable more question types.'
+          'All distinct factual items for these settings were already used in the previous set. Click "Generate Quiz" again to generate a fresh batch.'
         );
         setUsedSignatures([]);
+        setUsedQuestions([]);
       }
     }
   };
@@ -99,7 +164,7 @@ export default function QuizGeneratorView({
       <div>
         <h1 className="text-xl font-bold text-slate-900">Quiz Generator</h1>
         <p className="text-sm text-slate-600">
-          Configure question types, difficulty, and mode to generate exam-style questions strictly from your PDF.
+          Generate exam-style questions strictly from your PDF using Gemini AI or the offline Rule-Based engine.
         </p>
       </div>
 
@@ -138,9 +203,107 @@ export default function QuizGeneratorView({
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
           {/* Configuration Form */}
           <div className="space-y-5 rounded-xl border border-slate-200 bg-white p-5 lg:col-span-2">
-            <div className="flex items-center gap-2 border-b border-slate-100 pb-3">
-              <Sliders className="h-4 w-4 text-indigo-600" />
-              <h2 className="text-base font-semibold text-slate-900">Quiz Configuration</h2>
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div className="flex items-center gap-2">
+                <Sliders className="h-4 w-4 text-indigo-600" />
+                <h2 className="text-base font-semibold text-slate-900">Quiz Configuration</h2>
+              </div>
+              {aiStatus.model && (
+                <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-[11px] font-medium text-indigo-700">
+                  Model: {aiStatus.model}
+                </span>
+              )}
+            </div>
+
+            {/* Generation Engine Selector */}
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 uppercase">
+                Generation Engine
+              </label>
+              <div className="mt-2 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <button
+                  type="button"
+                  onClick={() => handleSwitchEngine('ai')}
+                  className={`flex items-start gap-3 rounded-xl border p-3 text-left transition-colors ${
+                    engineMode === 'ai'
+                      ? 'border-indigo-600 bg-indigo-50/70'
+                      : 'border-slate-200 bg-white hover:bg-slate-50'
+                  }`}
+                >
+                  <Sparkles
+                    className={`mt-0.5 h-4 w-4 shrink-0 ${
+                      engineMode === 'ai' ? 'text-indigo-600' : 'text-slate-400'
+                    }`}
+                  />
+                  <div>
+                    <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                      Gemini AI Mode
+                      {aiStatus.aiConfigured ? (
+                        <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
+                          Ready
+                        </span>
+                      ) : (
+                        <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
+                          Server Key Needed
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-slate-600">
+                      8 question types (incl. Conceptual, Application &amp; Assertion-Reason) with answer verification.
+                    </p>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleSwitchEngine('rule')}
+                  className={`flex items-start gap-3 rounded-xl border p-3 text-left transition-colors ${
+                    engineMode === 'rule'
+                      ? 'border-slate-900 bg-slate-50'
+                      : 'border-slate-200 bg-white hover:bg-slate-50'
+                  }`}
+                >
+                  <Cpu
+                    className={`mt-0.5 h-4 w-4 shrink-0 ${
+                      engineMode === 'rule' ? 'text-slate-800' : 'text-slate-400'
+                    }`}
+                  />
+                  <div>
+                    <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                      Rule-Based Mode
+                      <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
+                        Offline
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-slate-600">
+                      Instant browser-only NLP engine (5 types) with zero external API calls.
+                    </p>
+                  </div>
+                </button>
+              </div>
+
+              {engineMode === 'ai' && (
+                <div className="mt-2.5 flex flex-wrap items-center gap-4 rounded-lg border border-slate-100 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+                  <label className="flex cursor-pointer items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={verifyAnswers}
+                      onChange={(e) => setVerifyAnswers(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600"
+                    />
+                    <span>Independently verify AI answers against PDF text</span>
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={autoFallback}
+                      onChange={(e) => setAutoFallback(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600"
+                    />
+                    <span>Auto-fallback to Rule-Based if AI fails</span>
+                  </label>
+                </div>
+              )}
             </div>
 
             {/* PDF Selection */}
@@ -216,15 +379,15 @@ export default function QuizGeneratorView({
                 </label>
                 <button
                   type="button"
-                  onClick={() => setSelectedTypes(ALL_TYPES)}
+                  onClick={() => setSelectedTypes(availableTypes)}
                   className="text-xs font-medium text-indigo-600 hover:text-indigo-700"
                 >
                   Select All
                 </button>
               </div>
               <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2 md:grid-cols-3">
-                {ALL_TYPES.map((typeId) => {
-                  const checked = selectedTypes.includes(typeId);
+                {availableTypes.map((typeId) => {
+                  const checked = activeTypes.includes(typeId);
                   return (
                     <label
                       key={typeId}
@@ -308,27 +471,78 @@ export default function QuizGeneratorView({
               </div>
             </div>
 
+            {/* AI Generation Progress Bar */}
+            {aiGenerating && (
+              <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 p-4">
+                <div className="flex items-center gap-2 text-xs font-semibold text-indigo-800">
+                  <Loader2 className="h-4 w-4 animate-spin text-indigo-600" />
+                  <span>{aiProgress?.message || 'Generating questions with Gemini AI...'}</span>
+                </div>
+                {aiProgress?.totalChunks > 0 && (
+                  <div className="mt-2.5">
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-indigo-100">
+                      <div
+                        className="h-full bg-indigo-600 transition-all"
+                        style={{
+                          width: `${Math.min(
+                            100,
+                            Math.round((aiProgress.currentChunk / aiProgress.totalChunks) * 100)
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                    <div className="mt-1 flex justify-between text-[11px] text-indigo-700">
+                      <span>
+                        Section {aiProgress.currentChunk} / {aiProgress.totalChunks}
+                      </span>
+                      <span>{aiProgress.generatedSoFar || 0} candidate(s) ready</span>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             {errorMsg && (
-              <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-800">
-                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                <span>{errorMsg}</span>
+              <div className="space-y-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-3 text-xs text-rose-800">
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>{errorMsg}</span>
+                </div>
+                {engineMode === 'ai' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleSwitchEngine('rule');
+                      runGeneration('rule', false);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-slate-800"
+                  >
+                    <Cpu className="h-3.5 w-3.5" />
+                    Generate with Offline Rule-Based Fallback
+                  </button>
+                )}
               </div>
             )}
 
             <div className="flex flex-wrap items-center gap-3 border-t border-slate-100 pt-4">
               <button
                 type="button"
-                onClick={() => handleGenerate(false)}
-                className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700"
+                disabled={aiGenerating}
+                onClick={() => runGeneration(engineMode, false)}
+                className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-60"
               >
-                <Sparkles className="h-4 w-4" />
+                {aiGenerating ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Sparkles className="h-4 w-4" />
+                )}
                 Generate Quiz
               </button>
 
-              {generatedResult?.quiz && (
+              {generatedResult?.quiz && !aiGenerating && (
                 <button
                   type="button"
-                  onClick={() => handleGenerate(true)}
+                  onClick={() => runGeneration(engineMode, true)}
                   className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
                 >
                   <RefreshCw className="h-4 w-4" />
@@ -336,6 +550,12 @@ export default function QuizGeneratorView({
                 </button>
               )}
             </div>
+
+            {engineMode === 'ai' && (
+              <p className="text-[11px] text-slate-500">
+                Gemini AI requests run securely on the server using your configured GEMINI_API_KEY and are subject to Google Gemini API rate limits and quotas.
+              </p>
+            )}
           </div>
 
           {/* Right Panel: Extracted Facts & Output Summary */}
@@ -396,12 +616,17 @@ export default function QuizGeneratorView({
                         Quiz Ready ({generatedResult.quiz.questions.length} Questions)
                       </h3>
                     </div>
-                    <p className="mt-1 text-xs text-slate-600">
-                      Saved to My Quizzes. Launch it now or generate another question set.
-                    </p>
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600">
+                      <ShieldCheck className="h-3.5 w-3.5 text-indigo-600" />
+                      <span>
+                        {generatedResult.quiz.config?.engineMode === 'ai'
+                          ? `Generated via ${generatedResult.quiz.config?.model || 'Gemini AI'}`
+                          : 'Generated via Offline Rule-Based Engine'}
+                      </span>
+                    </div>
 
                     {generatedResult.warnings?.length > 0 && (
-                      <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-xs text-amber-800">
+                      <div className="mt-3 space-y-1 rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-xs text-amber-800">
                         {generatedResult.warnings.map((w, idx) => (
                           <p key={idx}>{w}</p>
                         ))}

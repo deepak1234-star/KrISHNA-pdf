@@ -1,4 +1,4 @@
-import { Menu, ShieldCheck } from 'lucide-react';
+import { Menu, ShieldCheck, Sparkles } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import AnalyticsView from './components/AnalyticsView.jsx';
 import DashboardView from './components/DashboardView.jsx';
@@ -12,6 +12,7 @@ import Sidebar from './components/Sidebar.jsx';
 import { gradeQuizAttempt } from './engine/grader.js';
 import { generateQuizFromPages } from './engine/questionGenerator.js';
 import { extractKnowledgeBase } from './engine/textAnalysis.js';
+import { fetchAiStatus, generateAiQuizFromPages } from './services/aiQuizClient.js';
 import {
   deleteAttempt,
   deletePdf,
@@ -28,6 +29,8 @@ import {
 } from './services/db.js';
 import { extractPdfFromFile } from './services/pdfExtractor.js';
 import { downloadJsonFile } from './utils/formatters.js';
+
+const RULE_ONLY_TYPES = new Set(['mcq', 'fill_blank', 'true_false', 'direct', 'match']);
 
 export default function App() {
   const [activeView, setActiveView] = useState('dashboard');
@@ -46,6 +49,10 @@ export default function App() {
     totalPages: 0,
   });
   const [uploadError, setUploadError] = useState(null);
+
+  const [aiStatus, setAiStatus] = useState({ aiConfigured: false, model: null });
+  const [aiGenerating, setAiGenerating] = useState(false);
+  const [aiProgress, setAiProgress] = useState(null);
 
   const [activeRunner, setActiveRunner] = useState(null); // { quiz, mode }
   const [reviewAttempt, setReviewAttempt] = useState(null);
@@ -72,18 +79,19 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    Promise.all([getAllPdfs(), getAllQuizzes(), getAllAttempts()])
-      .then(([loadedPdfs, loadedQuizzes, loadedAttempts]) => {
+    Promise.all([getAllPdfs(), getAllQuizzes(), getAllAttempts(), fetchAiStatus()])
+      .then(([loadedPdfs, loadedQuizzes, loadedAttempts, serverAiStatus]) => {
         if (!active) return;
         setPdfs(loadedPdfs);
         setQuizzes(loadedQuizzes);
         setAttempts(loadedAttempts);
+        setAiStatus(serverAiStatus);
         if (loadedPdfs.length > 0) {
           setSelectedPdfId(loadedPdfs[0].id);
         }
       })
       .catch((err) => {
-        console.error('Failed to load IndexedDB:', err);
+        console.error('Failed to initialize app:', err);
       })
       .finally(() => {
         if (active) setLoadingDb(false);
@@ -158,25 +166,34 @@ export default function App() {
     showToast('PDF deleted from local library.');
   };
 
-  const handleGenerateQuiz = async ({
+  const runRuleBasedGeneration = async ({
     pdf,
     title,
     questionCount,
     questionTypes,
     difficulty,
     excludeSignatures = [],
+    fallbackReason = null,
   }) => {
+    const ruleTypes = questionTypes.filter((t) => RULE_ONLY_TYPES.has(t));
+    const effectiveTypes = ruleTypes.length > 0 ? ruleTypes : ['mcq', 'fill_blank', 'true_false'];
+
     const output = generateQuizFromPages(pdf.pages, {
       questionCount,
-      questionTypes,
+      questionTypes: effectiveTypes,
       difficulty,
       excludeSignatures,
       pdfName: pdf.name,
       seed: Date.now() + Math.floor(Math.random() * 100000),
     });
 
+    const warnings = [...(output.warnings || [])];
+    if (fallbackReason) {
+      warnings.unshift(`Switched to offline Rule-Based fallback (${fallbackReason}).`);
+    }
+
     if (output.questions.length === 0) {
-      return { quiz: null, warnings: output.warnings };
+      return { quiz: null, warnings };
     }
 
     const quizRecord = await saveQuiz({
@@ -185,23 +202,126 @@ export default function App() {
       pdfName: pdf.name,
       config: {
         questionCount,
-        questionTypes,
+        questionTypes: effectiveTypes,
         difficulty,
+        engineMode: 'rule',
       },
       questions: output.questions,
     });
 
     setQuizzes((prev) => [quizRecord, ...prev]);
-    showToast(`Generated ${quizRecord.questions.length} question(s).`);
-    return { quiz: quizRecord, warnings: output.warnings };
+    showToast(`Generated ${quizRecord.questions.length} question(s) (Rule-Based).`);
+    return { quiz: quizRecord, warnings };
+  };
+
+  const handleGenerateQuiz = async ({
+    pdf,
+    title,
+    questionCount,
+    questionTypes,
+    difficulty,
+    engineMode = 'rule',
+    verifyAnswers = true,
+    autoFallback = true,
+    excludeSignatures = [],
+    excludeQuestions = [],
+  }) => {
+    if (engineMode !== 'ai') {
+      return runRuleBasedGeneration({
+        pdf,
+        title,
+        questionCount,
+        questionTypes,
+        difficulty,
+        excludeSignatures,
+      });
+    }
+
+    setAiGenerating(true);
+    setAiProgress({
+      phase: 'starting',
+      currentChunk: 0,
+      totalChunks: 1,
+      generatedSoFar: 0,
+      message: 'Preparing PDF chunks for Gemini AI...',
+    });
+
+    try {
+      const output = await generateAiQuizFromPages(
+        pdf.pages,
+        {
+          questionCount,
+          questionTypes,
+          difficulty,
+          verifyAnswers,
+          excludeSignatures,
+          excludeQuestions,
+          model: aiStatus.model || undefined,
+        },
+        (progress) => setAiProgress(progress)
+      );
+
+      if (output.questions.length === 0) {
+        if (autoFallback) {
+          return runRuleBasedGeneration({
+            pdf,
+            title,
+            questionCount,
+            questionTypes,
+            difficulty,
+            excludeSignatures,
+            fallbackReason: 'Gemini returned 0 verified questions for these settings',
+          });
+        }
+        return { quiz: null, warnings: output.warnings };
+      }
+
+      const quizRecord = await saveQuiz({
+        title,
+        pdfId: pdf.id,
+        pdfName: pdf.name,
+        config: {
+          questionCount,
+          questionTypes,
+          difficulty,
+          engineMode: 'ai',
+          model: output.model || aiStatus.model || 'gemini-3.5-flash',
+        },
+        questions: output.questions,
+      });
+
+      setQuizzes((prev) => [quizRecord, ...prev]);
+      showToast(`Generated ${quizRecord.questions.length} AI question(s).`);
+      return { quiz: quizRecord, warnings: output.warnings };
+    } catch (err) {
+      if (autoFallback) {
+        return runRuleBasedGeneration({
+          pdf,
+          title,
+          questionCount,
+          questionTypes,
+          difficulty,
+          excludeSignatures,
+          fallbackReason: err.message || 'AI request failed',
+        });
+      }
+      return { error: err.message || 'Gemini AI generation failed.' };
+    } finally {
+      setAiGenerating(false);
+      setAiProgress(null);
+    }
   };
 
   const handleRegenerateQuiz = async (existingQuiz, linkedPdf) => {
     const excludeSignatures = existingQuiz.questions
       .map((q) => q.factSignature)
       .filter(Boolean);
+    const excludeQuestions = existingQuiz.questions.map((q) => q.question).filter(Boolean);
+    const baseTitle = existingQuiz.title.replace(/\s*\(New Set\)$/, '');
 
-    const output = generateQuizFromPages(linkedPdf.pages, {
+    const res = await handleGenerateQuiz({
+      pdf: linkedPdf,
+      title: `${baseTitle} (New Set)`,
       questionCount: existingQuiz.config?.questionCount || existingQuiz.questions.length,
       questionTypes: existingQuiz.config?.questionTypes || [
         'mcq',
@@ -211,46 +331,31 @@ export default function App() {
         'match',
       ],
       difficulty: existingQuiz.config?.difficulty || 'medium',
+      engineMode:
+        existingQuiz.config?.engineMode === 'ai' && aiStatus.aiConfigured ? 'ai' : 'rule',
+      verifyAnswers: true,
+      autoFallback: true,
       excludeSignatures,
-      pdfName: linkedPdf.name,
-      seed: Date.now() + Math.floor(Math.random() * 100000),
+      excludeQuestions,
     });
 
-    // Fallback to full pool if excluded signatures exhausted all facts
-    const finalOutput =
-      output.questions.length > 0
-        ? output
-        : generateQuizFromPages(linkedPdf.pages, {
-            questionCount: existingQuiz.config?.questionCount || existingQuiz.questions.length,
-            questionTypes: existingQuiz.config?.questionTypes || [
-              'mcq',
-              'fill_blank',
-              'true_false',
-              'direct',
-              'match',
-            ],
-            difficulty: existingQuiz.config?.difficulty || 'medium',
-            excludeSignatures: [],
-            pdfName: linkedPdf.name,
-            seed: Date.now() + Math.floor(Math.random() * 100000),
-          });
-
-    if (finalOutput.questions.length === 0) {
-      showToast('Could not generate a new set from this PDF.');
-      return;
+    if (!res?.quiz) {
+      await handleGenerateQuiz({
+        pdf: linkedPdf,
+        title: `${baseTitle} (New Set)`,
+        questionCount: existingQuiz.config?.questionCount || existingQuiz.questions.length,
+        questionTypes: existingQuiz.config?.questionTypes || [
+          'mcq',
+          'fill_blank',
+          'true_false',
+          'direct',
+          'match',
+        ],
+        difficulty: existingQuiz.config?.difficulty || 'medium',
+        engineMode: 'rule',
+        excludeSignatures: [],
+      });
     }
-
-    const baseTitle = existingQuiz.title.replace(/\s*\(Set \d+\)$/, '');
-    const newQuiz = await saveQuiz({
-      title: `${baseTitle} (New Set)`,
-      pdfId: linkedPdf.id,
-      pdfName: linkedPdf.name,
-      config: existingQuiz.config,
-      questions: finalOutput.questions,
-    });
-
-    setQuizzes((prev) => [newQuiz, ...prev]);
-    showToast(`Created "${newQuiz.title}" with ${newQuiz.questions.length} questions.`);
   };
 
   const handleDeleteQuiz = async (id) => {
@@ -300,7 +405,6 @@ export default function App() {
       retryQuestions = originalQuiz.questions.filter((q) => wrongIds.has(q.id));
     }
 
-    // Fallback reconstruction if original quiz was deleted
     if (retryQuestions.length === 0) {
       retryQuestions = (attempt.questionResults || [])
         .filter((r) => r.status !== 'correct')
@@ -311,6 +415,8 @@ export default function App() {
           category: r.category,
           difficulty: r.difficulty,
           question: r.question,
+          assertion: r.assertion || undefined,
+          reason: r.reason || undefined,
           options: r.options || (r.type === 'true_false' ? ['True', 'False'] : undefined),
           pairs: r.pairs,
           rightOptions: r.pairs ? r.pairs.map((p) => p.right).sort() : undefined,
@@ -318,6 +424,7 @@ export default function App() {
           explanation: r.explanation,
           sourcePage: r.sourcePage,
           sourceExcerpt: r.sourceExcerpt,
+          verifiedByAI: Boolean(r.verifiedByAI),
         }));
     } else {
       retryQuestions = retryQuestions.map((q, idx) => ({ ...q, number: idx + 1 }));
@@ -351,6 +458,8 @@ export default function App() {
         category: r.category,
         difficulty: r.difficulty,
         question: r.question,
+        assertion: r.assertion || undefined,
+        reason: r.reason || undefined,
         options: r.options || (r.type === 'true_false' ? ['True', 'False'] : undefined),
         pairs: r.pairs,
         rightOptions: r.pairs ? r.pairs.map((p) => p.right).sort() : undefined,
@@ -358,6 +467,7 @@ export default function App() {
         explanation: r.explanation,
         sourcePage: r.sourcePage,
         sourceExcerpt: r.sourceExcerpt,
+        verifiedByAI: Boolean(r.verifiedByAI),
       }));
       handleStartQuiz(
         {
@@ -436,10 +546,17 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-3">
-            <span className="hidden items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-xs font-medium text-emerald-700 sm:inline-flex">
-              <ShieldCheck className="h-3.5 w-3.5" />
-              Offline Rule-Based Engine • No AI APIs
-            </span>
+            {aiStatus.aiConfigured ? (
+              <span className="hidden items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-3 py-1 text-xs font-medium text-indigo-700 sm:inline-flex">
+                <Sparkles className="h-3.5 w-3.5" />
+                Gemini AI Ready ({aiStatus.model}) • Offline Fallback
+              </span>
+            ) : (
+              <span className="hidden items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-xs font-medium text-emerald-700 sm:inline-flex">
+                <ShieldCheck className="h-3.5 w-3.5" />
+                Offline Rule-Based Engine Ready
+              </span>
+            )}
           </div>
         </header>
 
@@ -503,6 +620,9 @@ export default function App() {
               onGenerateQuiz={handleGenerateQuiz}
               onStartQuiz={handleStartQuiz}
               onNavigateLibrary={() => setActiveView('library')}
+              aiStatus={aiStatus}
+              aiGenerating={aiGenerating}
+              aiProgress={aiProgress}
             />
           ) : activeView === 'quizzes' ? (
             <MyQuizzesView

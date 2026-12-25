@@ -47,7 +47,14 @@ export function gradeQuestion(question, userAnswer) {
     return { status: 'unattempted', isCorrect: false };
   }
 
-  if (question.type === 'mcq' || question.type === 'true_false') {
+  if (
+    question.type === 'mcq' ||
+    question.type === 'assertion_reason' ||
+    question.type === 'true_false' ||
+    ((question.type === 'conceptual' || question.type === 'application') &&
+      Array.isArray(question.options) &&
+      question.options.length > 0)
+  ) {
     const isCorrect = raw === question.correctAnswer;
     return { status: isCorrect ? 'correct' : 'incorrect', isCorrect };
   }
@@ -67,7 +74,11 @@ export function gradeQuestion(question, userAnswer) {
     return { status: isCorrect ? 'correct' : 'incorrect', isCorrect };
   }
 
-  if (question.type === 'direct') {
+  if (
+    question.type === 'direct' ||
+    ((question.type === 'conceptual' || question.type === 'application') &&
+      (!Array.isArray(question.options) || question.options.length === 0))
+  ) {
     const userNorm = normalizeForCompare(raw);
     const expectedNorm = normalizeForCompare(question.correctAnswer);
 
@@ -134,8 +145,11 @@ export function gradeQuizAttempt(questions, answersMap = {}, timeTakenSeconds = 
       category: q.category,
       difficulty: q.difficulty,
       question: q.question,
+      assertion: q.assertion || null,
+      reason: q.reason || null,
       options: q.options || null,
       pairs: q.pairs || null,
+      verifiedByAI: Boolean(q.verifiedByAI),
       userAnswer: userAnswer ?? null,
       correctAnswer: q.correctAnswer,
       explanation: q.explanation,

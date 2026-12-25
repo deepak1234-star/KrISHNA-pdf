@@ -111,6 +111,41 @@ describe('Real PDF Extraction & End-to-End Quiz Generation', () => {
     expect(extracted.wordCount).toBe(0);
   });
 
+  it('rejects corrupted or non-PDF buffers with a clear error', async () => {
+    const corrupted = new TextEncoder().encode('NOT_A_VALID_PDF_FILE_CONTENT').buffer;
+    await expect(extractPdfFromBuffer(corrupted, 'Corrupted.pdf')).rejects.toThrow(
+      /Could not read "Corrupted\.pdf"/i
+    );
+  });
+
+  it('handles PDFs with technical concepts and tabular numbers cleanly', async () => {
+    const pdfDoc = await PDFDocument.create();
+    const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
+    const page = pdfDoc.addPage([600, 800]);
+    const rows = [
+      'HTTP Status Codes & Network Latency Table',
+      'Status 200 OK indicates a successful HTTP response.',
+      'Status 429 Too Many Requests indicates the client exceeded the rate limit.',
+      'TCP uses a three-way handshake to establish a reliable connection.',
+      'DNS translates human-readable domain names into IP addresses.',
+    ];
+    let y = 740;
+    for (const r of rows) {
+      page.drawText(r, { x: 40, y, size: 11, font });
+      y -= 26;
+    }
+    const bytes = await pdfDoc.save();
+    const extracted = await extractPdfFromBuffer(bytes.buffer, 'Networking_Table.pdf');
+    expect(extracted.isScanned).toBe(false);
+    expect(extracted.fullText).toContain('429');
+    const quiz = generateQuizFromPages(extracted.pages, {
+      questionCount: 5,
+      questionTypes: ['mcq', 'fill_blank', 'true_false', 'direct'],
+      seed: 99,
+    });
+    expect(quiz.questions.length).toBeGreaterThanOrEqual(2);
+  });
+
   it('validates JSON backup import/export schema', () => {
     const valid = {
       app: 'QuizForgePDF',

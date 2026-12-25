@@ -159,11 +159,16 @@ export default function ResultsReviewView({
               className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <span className="text-xs font-bold text-slate-500">Q{item.number || idx + 1}</span>
                   <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700">
                     {QUESTION_TYPE_LABELS[item.type] || item.type}
                   </span>
+                  {item.verifiedByAI && (
+                    <span className="rounded bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
+                      AI Verified
+                    </span>
+                  )}
                 </div>
                 <span
                   className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-semibold ${statusBadge.classes}`}
@@ -174,6 +179,18 @@ export default function ResultsReviewView({
               </div>
 
               <p className="mt-3 text-sm font-semibold text-slate-900">{item.question}</p>
+              {item.assertion && item.reason && (
+                <div className="mt-2 space-y-1 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
+                  <div>
+                    <span className="font-bold text-indigo-700">Assertion (A): </span>
+                    <span className="text-slate-700">{item.assertion}</span>
+                  </div>
+                  <div>
+                    <span className="font-bold text-sky-700">Reason (R): </span>
+                    <span className="text-slate-700">{item.reason}</span>
+                  </div>
+                </div>
+              )}
 
               {/* Answers Display */}
               {item.type === 'match' && item.pairResults ? (

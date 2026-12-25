@@ -181,11 +181,27 @@ export default function QuizRunnerView({ quiz, mode = 'exam', onSubmit, onCancel
               <h2 className="text-base leading-relaxed font-semibold text-slate-900 sm:text-lg">
                 {currentQ.question}
               </h2>
+              {currentQ.type === 'assertion_reason' && currentQ.assertion && currentQ.reason && (
+                <div className="mt-3 space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm">
+                  <div>
+                    <span className="font-bold text-indigo-700">Assertion (A): </span>
+                    <span className="text-slate-800">{currentQ.assertion}</span>
+                  </div>
+                  <div>
+                    <span className="font-bold text-sky-700">Reason (R): </span>
+                    <span className="text-slate-800">{currentQ.reason}</span>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Interactive Answer Input Area */}
             <div className="mt-5">
-              {currentQ.type === 'mcq' && (
+              {(currentQ.type === 'mcq' ||
+                currentQ.type === 'assertion_reason' ||
+                ((currentQ.type === 'conceptual' || currentQ.type === 'application') &&
+                  Array.isArray(currentQ.options) &&
+                  currentQ.options.length > 0)) && (
                 <div className="space-y-2.5">
                   {(currentQ.options || []).map((option, idx) => {
                     const letter = String.fromCharCode(65 + idx);
@@ -257,7 +273,9 @@ export default function QuizRunnerView({ quiz, mode = 'exam', onSubmit, onCancel
                 </div>
               )}
 
-              {currentQ.type === 'direct' && (
+              {(currentQ.type === 'direct' ||
+                ((currentQ.type === 'conceptual' || currentQ.type === 'application') &&
+                  (!Array.isArray(currentQ.options) || currentQ.options.length === 0))) && (
                 <div className="space-y-2">
                   <label className="block text-xs font-medium text-slate-600">
                     Write a concise factual answer:

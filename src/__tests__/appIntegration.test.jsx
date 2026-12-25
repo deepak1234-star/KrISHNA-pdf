@@ -223,4 +223,103 @@ describe('Full App UI Flow Integration', () => {
     expect(screen.getByText(/Recent Accuracy Trend/i)).toBeInTheDocument();
     expect(screen.getByText(/Accuracy by Question Type/i)).toBeInTheDocument();
   });
+
+  it('supports Gemini AI generation mode with progress, verified badge, and fallback on API failure', async () => {
+    const user = userEvent.setup();
+    const origFetch = globalThis.fetch;
+
+    // Mock /api/health -> AI configured, and /api/generate-quiz -> 1 conceptual + 1 assertion_reason + verify
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes('/api/health')) {
+        return new Response(
+          JSON.stringify({ ok: true, aiConfigured: true, model: 'gemini-3.5-flash' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (String(url).includes('/api/generate-quiz')) {
+        const body = JSON.parse(init.body);
+        if (body.action === 'verify') {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              verified: body.questions.map((q) => ({ ...q, verifiedByAI: true })),
+              discardedCount: 0,
+              model: 'gemini-3.5-flash',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            model: 'gemini-3.5-flash',
+            questions: [
+              {
+                type: 'assertion_reason',
+                difficulty: 'medium',
+                question: 'Evaluate Assertion (A) and Reason (R):',
+                assertion: 'Green plants convert light energy into chemical energy.',
+                reason: 'Photosynthesis occurs in green plants.',
+                options: [
+                  'Both A and R are true, and R is the correct explanation of A.',
+                  'Both A and R are true, but R is not the correct explanation of A.',
+                  'A is true, but R is false.',
+                  'A is false, but R is true.',
+                ],
+                correctAnswer: 'Both A and R are true, and R is the correct explanation of A.',
+                explanation: 'Supported by Page 1.',
+                sourcePage: 1,
+                sourceExcerpt: 'Photosynthesis is the process by which green plants convert light energy into chemical energy.',
+                factSignature: 'ai:ar:1',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return origFetch(url, init);
+    };
+
+    try {
+      render(<App />);
+
+      await waitFor(() => {
+        expect(screen.getByText(/Gemini AI Ready \(gemini-3.5-flash\)/i)).toBeInTheDocument();
+      });
+
+      await user.click(screen.getByRole('button', { name: /Quiz Generator/i }));
+      await user.click(screen.getByRole('button', { name: /^Generate Quiz$/i }));
+
+      await waitFor(() => {
+        expect(screen.getByText(/Generated via gemini-3.5-flash/i)).toBeInTheDocument();
+      });
+
+      await user.click(screen.getByRole('button', { name: /Start Exam Quiz/i }));
+      expect(
+        screen.getByText('Green plants convert light energy into chemical energy.')
+      ).toBeInTheDocument();
+      expect(screen.getByText('Photosynthesis occurs in green plants.')).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: /Exit Without Saving/i }));
+
+      // Verify automatic fallback to Rule-Based engine on Gemini 429 rate-limit error
+      globalThis.fetch = async (url) => {
+        if (String(url).includes('/api/generate-quiz')) {
+          return new Response(
+            JSON.stringify({ ok: false, code: 'RATE_LIMIT', message: 'Rate limit exceeded' }),
+            { status: 429, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return origFetch(url);
+      };
+
+      await user.click(screen.getByRole('button', { name: /^Generate Quiz$/i }));
+      await waitFor(() => {
+        expect(
+          screen.getByText(/Switched to offline Rule-Based fallback/i)
+        ).toBeInTheDocument();
+      });
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

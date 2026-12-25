@@ -1,0 +1,95 @@
+import { metric } from '@vercel/functions';
+import {
+  generateChunkWithGemini,
+  verifyQuestionsWithGemini,
+} from '../server/geminiService.js';
+
+export async function POST(request) {
+  const startedAt = performance.now();
+  let outcome = 'success';
+  let action = 'generate_chunk';
+
+  try {
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      outcome = 'bad_request';
+      return Response.json(
+        { ok: false, code: 'INVALID_JSON', message: 'Request body must be valid JSON.' },
+        { status: 400 }
+      );
+    }
+
+    action = body?.action === 'verify' ? 'verify' : 'generate_chunk';
+    const pages = Array.isArray(body?.pages) ? body.pages : [];
+
+    if (pages.length === 0) {
+      outcome = 'bad_request';
+      return Response.json(
+        { ok: false, code: 'MISSING_PAGES', message: 'PDF pages text is required.' },
+        { status: 400 }
+      );
+    }
+
+    if (action === 'verify') {
+      const questions = Array.isArray(body?.questions) ? body.questions : [];
+      const result = await verifyQuestionsWithGemini({
+        questions,
+        pages,
+        model: body?.model,
+      });
+
+      metric('quiz.ai_verify', result.verified.length, {
+        outcome: 'success',
+        model: result.model,
+      });
+
+      return Response.json({ ok: true, ...result });
+    }
+
+    const questionCount = Math.max(1, Math.min(25, Number(body?.questionCount) || 5));
+    const questionTypes = Array.isArray(body?.questionTypes) && body.questionTypes.length > 0
+      ? body.questionTypes
+      : ['mcq', 'fill_blank', 'true_false', 'direct', 'match'];
+    const difficulty = ['easy', 'medium', 'hard'].includes(body?.difficulty)
+      ? body.difficulty
+      : 'medium';
+
+    const result = await generateChunkWithGemini({
+      pages,
+      questionCount,
+      questionTypes,
+      difficulty,
+      excludeQuestions: Array.isArray(body?.excludeQuestions) ? body.excludeQuestions : [],
+      excludeSignatures: Array.isArray(body?.excludeSignatures) ? body.excludeSignatures : [],
+      model: body?.model,
+    });
+
+    metric('quiz.ai_generate', result.questions.length, {
+      outcome: 'success',
+      model: result.model,
+      difficulty,
+    });
+
+    return Response.json({ ok: true, ...result });
+  } catch (err) {
+    outcome = 'error';
+    console.error(`[api/generate-quiz:${action}]`, err?.code || 'ERR', err?.message || err);
+
+    const status = err?.status && err.status >= 400 && err.status < 600 ? err.status : 500;
+    return Response.json(
+      {
+        ok: false,
+        code: err?.code || 'SERVER_ERROR',
+        message: err?.message || 'Internal error generating AI quiz.',
+      },
+      { status }
+    );
+  } finally {
+    metric('quiz.ai_duration_ms', Math.round(performance.now() - startedAt), {
+      outcome,
+      action,
+    });
+  }
+}

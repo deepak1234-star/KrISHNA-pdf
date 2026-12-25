@@ -4,6 +4,9 @@ export const QUESTION_TYPE_LABELS = {
   true_false: 'True / False',
   direct: 'Direct Factual',
   match: 'Match the Following',
+  conceptual: 'Conceptual',
+  application: 'Application-Based',
+  assertion_reason: 'Assertion & Reason',
 };
 
 export const QUESTION_TYPE_SHORT = {
@@ -12,6 +15,9 @@ export const QUESTION_TYPE_SHORT = {
   true_false: 'True / False',
   direct: 'Direct',
   match: 'Match',
+  conceptual: 'Conceptual',
+  application: 'Application',
+  assertion_reason: 'Assertion/Reason',
 };
 
 export const DIFFICULTY_STYLES = {
