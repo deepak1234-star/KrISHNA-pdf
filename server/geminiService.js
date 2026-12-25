@@ -6,7 +6,7 @@ import {
 
 export const DEFAULT_GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash';
 
-const REQUEST_TIMEOUT_MS = 28000;
+const REQUEST_TIMEOUT_MS = 50000;
 const MAX_RETRIES = 1;
 const DEFAULT_MAX_OUTPUT_TOKENS = 8192;
 

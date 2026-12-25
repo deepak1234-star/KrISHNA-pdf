@@ -106,7 +106,7 @@ export function buildOverlappingPageChunks(pages, maxCharsPerChunk = 10000) {
   return buildPageChunks(pages, maxCharsPerChunk, 1);
 }
 
-async function postApiWithTimeout(payload, timeoutMs = 55000) {
+async function postApiWithTimeout(payload, timeoutMs = 58000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -294,7 +294,7 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
     throw new Error('Select at least one supported question type (MCQ, Match the Following, or True/False).');
   }
 
-  const allChunks = buildOverlappingPageChunks(pages, 5500);
+  const allChunks = buildOverlappingPageChunks(pages, 3800);
   const totalPagesCount = totalPdfPages || Math.max(pages?.length || 0, ...pages.map((p) => p.pageNumber || 0), 0);
 
   if (allChunks.length === 0) {
