@@ -169,7 +169,10 @@ async function analyzeChunkRecursively(chunkPages, chunkIdx, totalChunks, model,
     );
   } catch (err) {
     if (
-      (err?.code === 'TOKEN_LIMIT' || err?.code === 'RESPONSE_TRUNCATED') &&
+      (err?.code === 'TOKEN_LIMIT' ||
+        err?.code === 'RESPONSE_TRUNCATED' ||
+        err?.code === 'TIMEOUT' ||
+        err?.status === 504) &&
       chunkPages.length > 1
     ) {
       const mid = Math.ceil(chunkPages.length / 2);
@@ -291,7 +294,7 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
     throw new Error('Select at least one supported question type (MCQ, Match the Following, or True/False).');
   }
 
-  const allChunks = buildOverlappingPageChunks(pages, 10000);
+  const allChunks = buildOverlappingPageChunks(pages, 5500);
   const totalPagesCount = totalPdfPages || Math.max(pages?.length || 0, ...pages.map((p) => p.pageNumber || 0), 0);
 
   if (allChunks.length === 0) {

@@ -6,8 +6,8 @@ import {
 
 export const DEFAULT_GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash';
 
-const REQUEST_TIMEOUT_MS = 45000;
-const MAX_RETRIES = 2;
+const REQUEST_TIMEOUT_MS = 28000;
+const MAX_RETRIES = 1;
 const DEFAULT_MAX_OUTPUT_TOKENS = 8192;
 
 const TYPE_DESCRIPTIONS = {
@@ -212,13 +212,16 @@ function classifyGeminiError(err) {
 }
 
 function isRetryableError(err) {
+  // Never retry a slow timeout inside the same 60s serverless request; client handles timeout retry/chunk-split.
+  if (err?.name === 'AbortError' || /timeout|timed out/i.test(err?.message || '')) {
+    return false;
+  }
   const status = err?.status || err?.code;
   return (
     status === 429 ||
     status === 503 ||
     status === 500 ||
-    err?.name === 'AbortError' ||
-    /timeout|ECONNRESET|ETIMEDOUT|fetch failed/i.test(err?.message || '')
+    /ECONNRESET|fetch failed/i.test(err?.message || '')
   );
 }
 
@@ -331,6 +334,7 @@ Never invent outside information.`;
           responseSchema: ANALYSIS_SCHEMA,
           temperature: 0.15,
           maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
+          thinkingConfig: { thinkingBudget: 0 },
         },
       })
     );
@@ -498,6 +502,7 @@ ${formattedPages}`;
           responseSchema: GENERATION_SCHEMA,
           temperature: difficulty === 'very_hard' ? 0.3 : 0.4,
           maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
+          thinkingConfig: { thinkingBudget: difficulty === 'very_hard' ? 512 : 0 },
         },
       })
     );
@@ -600,6 +605,7 @@ ${diffAuditInstruction}`;
           responseSchema: VERIFICATION_SCHEMA,
           temperature: 0.1,
           maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
+          thinkingConfig: { thinkingBudget: 0 },
         },
       })
     );
