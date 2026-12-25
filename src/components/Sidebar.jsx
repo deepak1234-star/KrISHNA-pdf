@@ -104,10 +104,10 @@ export default function Sidebar({ activeView, onNavigate, mobileOpen, onCloseMob
           <div className="rounded-lg border border-indigo-200 bg-indigo-50/70 p-3">
             <div className="flex items-center gap-2 text-xs font-semibold text-indigo-900">
               <ShieldCheck className="h-4 w-4 shrink-0 text-indigo-600" />
-              Gemini AI + Local Fallback
+              Gemini AI + Local IndexedDB
             </div>
             <p className="mt-1 text-[11px] leading-relaxed text-indigo-800">
-              Server-side Gemini API keeps keys private, with offline rule-based generation &amp; IndexedDB built in.
+              Server-side Gemini API keeps keys private, with PDF.js + Tesseract OCR and local IndexedDB history.
             </p>
           </div>
         </div>

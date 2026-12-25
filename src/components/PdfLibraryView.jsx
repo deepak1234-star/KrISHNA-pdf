@@ -1,9 +1,11 @@
 import {
   AlertTriangle,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Eye,
   FileText,
+  ScanText,
   Search,
   Sparkles,
   Trash2,
@@ -13,6 +15,13 @@ import {
 import { useRef, useState } from 'react';
 import { formatBytes, formatDate } from '../utils/formatters.js';
 
+const METHOD_BADGE = {
+  native: { label: 'Native Text', classes: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+  ocr: { label: 'Tesseract OCR', classes: 'bg-sky-50 text-sky-700 border-sky-200' },
+  gemini_vision: { label: 'Gemini Vision', classes: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+  failed: { label: 'Needs Review', classes: 'bg-amber-50 text-amber-800 border-amber-200' },
+};
+
 export default function PdfLibraryView({
   pdfs,
   onUploadPdf,
@@ -21,9 +30,12 @@ export default function PdfLibraryView({
   extractingState,
   uploadError,
   clearUploadError,
+  aiConfigured = false,
 }) {
   const fileInputRef = useRef(null);
   const [dragActive, setDragActive] = useState(false);
+  const [enableOcr, setEnableOcr] = useState(true);
+  const [useGeminiVision, setUseGeminiVision] = useState(false);
   const [previewPdf, setPreviewPdf] = useState(null);
   const [previewPage, setPreviewPage] = useState(1);
   const [searchQuery, setSearchQuery] = useState('');
@@ -32,7 +44,7 @@ export default function PdfLibraryView({
     if (!fileList || fileList.length === 0) return;
     clearUploadError();
     for (const file of Array.from(fileList)) {
-      await onUploadPdf(file);
+      await onUploadPdf(file, { enableOcr, useGeminiVision });
     }
   };
 
@@ -49,7 +61,11 @@ export default function PdfLibraryView({
     setSearchQuery('');
   };
 
-  const currentPageObj = previewPdf?.pages?.find((p) => p.pageNumber === previewPage) || previewPdf?.pages?.[0];
+  const currentPageObj =
+    previewPdf?.pages?.find((p) => p.pageNumber === previewPage) || previewPdf?.pages?.[0];
+  const currentPageStatus = previewPdf?.pageStatuses?.find(
+    (s) => s.pageNumber === (currentPageObj?.pageNumber || previewPage)
+  );
   const filteredPages = previewPdf?.pages?.filter((p) =>
     searchQuery.trim()
       ? p.text.toLowerCase().includes(searchQuery.trim().toLowerCase())
@@ -62,7 +78,7 @@ export default function PdfLibraryView({
         <div>
           <h1 className="text-xl font-bold text-slate-900">PDF Library</h1>
           <p className="text-sm text-slate-600">
-            Upload study PDFs, inspect extracted text, and keep materials saved locally for offline quiz generation.
+            Layout-aware PDF.js extraction, automatic Tesseract.js OCR for scanned pages, and optional Gemini Vision for visual tables &amp; diagrams.
           </p>
         </div>
         <button
@@ -74,6 +90,34 @@ export default function PdfLibraryView({
           <Upload className="h-4 w-4" />
           Upload PDF
         </button>
+      </div>
+
+      {/* Extraction Options */}
+      <div className="flex flex-wrap items-center gap-5 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-700">
+        <label className="flex cursor-pointer items-center gap-2">
+          <input
+            type="checkbox"
+            checked={enableOcr}
+            onChange={(e) => setEnableOcr(e.target.checked)}
+            className="h-4 w-4 rounded border-slate-300 text-indigo-600"
+          />
+          <ScanText className="h-4 w-4 text-sky-600" />
+          <span>Run Tesseract.js OCR automatically on scanned pages</span>
+        </label>
+
+        <label className="flex cursor-pointer items-center gap-2">
+          <input
+            type="checkbox"
+            checked={useGeminiVision}
+            disabled={!aiConfigured}
+            onChange={(e) => setUseGeminiVision(e.target.checked)}
+            className="h-4 w-4 rounded border-slate-300 text-indigo-600 disabled:opacity-50"
+          />
+          <Sparkles className="h-4 w-4 text-indigo-600" />
+          <span>
+            Use Gemini Vision on low-text/visual pages {!aiConfigured && '(Server Key Needed)'}
+          </span>
+        </label>
       </div>
 
       {/* Upload Dropzone */}
@@ -111,7 +155,7 @@ export default function PdfLibraryView({
         {extractingState.active ? (
           <div className="mx-auto max-w-md space-y-3">
             <div className="text-sm font-semibold text-indigo-700">
-              Extracting text from "{extractingState.fileName}"...
+              {extractingState.message || `Processing "${extractingState.fileName}"...`}
             </div>
             <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-200">
               <div
@@ -138,13 +182,13 @@ export default function PdfLibraryView({
               Drop PDF study materials here, or click to browse
             </p>
             <p className="mt-1 text-xs text-slate-500">
-              Supports multi-page textbooks, lecture notes, and study guides. Processed 100% locally in your browser via PDF.js.
+              Supports native text, multi-column layouts, tables, scanned pages (OCR), and mixed PDFs.
             </p>
           </div>
         )}
       </div>
 
-      {/* Clear Error / Scanned PDF Notice */}
+      {/* Clear Error / Extraction Warning Banner */}
       {uploadError && (
         <div className="flex items-start gap-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900">
           <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
@@ -169,100 +213,105 @@ export default function PdfLibraryView({
           <FileText className="mx-auto h-10 w-10 text-slate-300" />
           <h2 className="mt-3 text-base font-semibold text-slate-900">Your PDF Library is empty</h2>
           <p className="mt-1 text-sm text-slate-500">
-            Upload a text-based PDF above to inspect its extracted content and generate practice quizzes.
+            Upload a PDF above to extract its text and generate Gemini AI quizzes.
           </p>
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-          {pdfs.map((pdf) => (
-            <div
-              key={pdf.id}
-              className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-5 shadow-2xs"
-            >
-              <div>
-                <div className="flex items-start justify-between gap-3">
-                  <div className="flex min-w-0 items-start gap-3">
-                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600">
-                      <FileText className="h-5 w-5" />
-                    </div>
-                    <div className="min-w-0">
-                      <h3 className="truncate text-sm font-semibold text-slate-900" title={pdf.name}>
-                        {pdf.name}
-                      </h3>
-                      <div className="mt-0.5 text-xs text-slate-500">
-                        {pdf.pageCount} page(s) • {pdf.wordCount.toLocaleString()} words •{' '}
-                        {formatBytes(pdf.fileSize)}
+          {pdfs.map((pdf) => {
+            const statuses = pdf.pageStatuses || [];
+            const ocrCount = statuses.filter((s) => s.method === 'ocr').length;
+            const visionCount = statuses.filter((s) => s.method === 'gemini_vision').length;
+            const failedCount =
+              pdf.failedPagesCount ?? statuses.filter((s) => s.method === 'failed').length;
+            const okCount = pdf.processedPagesCount ?? Math.max(0, pdf.pageCount - failedCount);
+
+            return (
+              <div
+                key={pdf.id}
+                className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-5 shadow-2xs"
+              >
+                <div>
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex min-w-0 items-start gap-3">
+                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600">
+                        <FileText className="h-5 w-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <h3 className="truncate text-sm font-semibold text-slate-900" title={pdf.name}>
+                          {pdf.name}
+                        </h3>
+                        <div className="mt-0.5 text-xs text-slate-500">
+                          {pdf.pageCount} page(s) • {pdf.wordCount.toLocaleString()} words •{' '}
+                          {formatBytes(pdf.fileSize)}
+                        </div>
                       </div>
                     </div>
                   </div>
-                </div>
 
-                {pdf.stats && (
-                  <div className="mt-4 flex flex-wrap gap-1.5">
-                    <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700">
-                      {pdf.stats.qualitySentences || 0} clear sentences
+                  {/* Page Extraction Status Badges */}
+                  <div className="mt-3 flex flex-wrap gap-1.5">
+                    <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
+                      <CheckCircle2 className="h-3 w-3" />
+                      {okCount}/{pdf.pageCount} page(s) extracted
                     </span>
-                    {pdf.stats.definitionsCount > 0 && (
-                      <span className="rounded-md bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700">
-                        {pdf.stats.definitionsCount} definitions
+                    {ocrCount > 0 && (
+                      <span className="rounded-md border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-700">
+                        {ocrCount} OCR page(s)
                       </span>
                     )}
-                    {pdf.stats.datesCount > 0 && (
-                      <span className="rounded-md bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700">
-                        {pdf.stats.datesCount} dates
+                    {visionCount > 0 && (
+                      <span className="rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700">
+                        {visionCount} Gemini Vision page(s)
                       </span>
                     )}
-                    {pdf.stats.peopleCount > 0 && (
-                      <span className="rounded-md bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
-                        {pdf.stats.peopleCount} people
-                      </span>
-                    )}
-                    {pdf.stats.placesCount > 0 && (
-                      <span className="rounded-md bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-700">
-                        {pdf.stats.placesCount} places
+                    {failedCount > 0 && (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+                        <AlertTriangle className="h-3 w-3" />
+                        {failedCount} page(s) need OCR/review
                       </span>
                     )}
                   </div>
-                )}
 
-                <p className="mt-3 line-clamp-2 text-xs leading-relaxed text-slate-600">
-                  {pdf.fullText.slice(0, 220)}
-                  {pdf.fullText.length > 220 ? '…' : ''}
-                </p>
-              </div>
+                  <p className="mt-3 line-clamp-2 text-xs leading-relaxed text-slate-600">
+                    {pdf.fullText.slice(0, 220)}
+                    {pdf.fullText.length > 220 ? '…' : ''}
+                  </p>
+                </div>
 
-              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3">
-                <span className="text-[11px] text-slate-400">Added {formatDate(pdf.uploadedAt)}</span>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => openPreview(pdf)}
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                  >
-                    <Eye className="h-3.5 w-3.5" />
-                    Preview Text
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onGenerateFromPdf(pdf.id)}
-                    className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700"
-                  >
-                    <Sparkles className="h-3.5 w-3.5" />
-                    Generate Quiz
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onDeletePdf(pdf.id)}
-                    className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                    title="Delete PDF"
-                    aria-label={`Delete ${pdf.name}`}
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
+                <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3">
+                  <span className="text-[11px] text-slate-400">Added {formatDate(pdf.uploadedAt)}</span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => openPreview(pdf)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      <Eye className="h-3.5 w-3.5" />
+                      Preview Text
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onGenerateFromPdf(pdf.id)}
+                      className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      Generate Quiz
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onDeletePdf(pdf.id)}
+                      className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                      title="Delete PDF"
+                      aria-label={`Delete ${pdf.name}`}
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
                 </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -289,7 +338,7 @@ export default function PdfLibraryView({
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 bg-slate-50 px-5 py-2.5">
-              <div className="relative flex-1 min-w-[180px]">
+              <div className="relative min-w-[180px] flex-1">
                 <Search className="absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
                 <input
                   type="text"
@@ -327,6 +376,19 @@ export default function PdfLibraryView({
               )}
             </div>
 
+            {!searchQuery.trim() && currentPageStatus && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-5 py-2 text-xs">
+                <span
+                  className={`rounded-md border px-2 py-0.5 font-semibold ${
+                    (METHOD_BADGE[currentPageStatus.method] || METHOD_BADGE.native).classes
+                  }`}
+                >
+                  {(METHOD_BADGE[currentPageStatus.method] || METHOD_BADGE.native).label}
+                </span>
+                <span className="text-slate-600">{currentPageStatus.message}</span>
+              </div>
+            )}
+
             <div className="custom-scrollbar flex-1 overflow-y-auto p-5">
               {searchQuery.trim() ? (
                 filteredPages && filteredPages.length > 0 ? (
@@ -344,12 +406,12 @@ export default function PdfLibraryView({
                   </div>
                 ) : (
                   <p className="text-center text-sm text-slate-500">
-                    No pages match "{searchQuery}".
+                    No pages match &quot;{searchQuery}&quot;.
                   </p>
                 )
               ) : (
                 <pre className="font-sans text-sm leading-relaxed whitespace-pre-wrap text-slate-700">
-                  {currentPageObj?.text || '(No extractable text on this page)'}
+                  {currentPageObj?.text || '(No extractable text on this page — requires OCR or manual review)'}
                 </pre>
               )}
             </div>

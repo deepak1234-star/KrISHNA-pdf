@@ -1,5 +1,8 @@
 import { GoogleGenAI, Type } from '@google/genai';
-import { validateAndDeduplicateQuestions } from './questionValidator.js';
+import {
+  ALLOWED_QUESTION_TYPES,
+  validateAndDeduplicateQuestions,
+} from './questionValidator.js';
 
 export const DEFAULT_GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash';
 
@@ -7,42 +10,43 @@ const REQUEST_TIMEOUT_MS = 45000;
 const MAX_RETRIES = 2;
 
 const TYPE_DESCRIPTIONS = {
-  mcq: 'Multiple Choice Question (mcq): 4 meaningful, distinct options grounded in the text; one unambiguously correct answer.',
-  fill_blank: 'Fill in the Blank (fill_blank): A factual sentence from the text with a single key term/name/date/number replaced by ________.',
-  true_false: 'True or False (true_false): A clear factual statement; correctAnswer must be strictly "True" or "False". If False, introduce a realistic factual contradiction relative to the PDF.',
-  direct: 'Direct Factual (direct): A concise exam-style question (Who/What/When/Where/How many) with a concise, exact answer.',
-  match: 'Match the Following (match): 4 cohesive pairs ({ left, right }) from the text (e.g., Terms & Descriptions, People & Contributions, Events & Dates).',
-  conceptual: 'Conceptual Question (conceptual): Tests deeper understanding of why/how a principle or concept in the text works, with 4 distinct options.',
-  application: 'Application-Based Question (application): Presents a realistic scenario or problem applying a concept/rule from the text, with 4 distinct options.',
-  assertion_reason:
-    'Assertion and Reason (assertion_reason): Provide "assertion" (Statement A) and "reason" (Statement R) grounded in the text, set question to "Evaluate Assertion (A) and Reason (R):", and use the exact 4 standard options: ["Both A and R are true, and R is the correct explanation of A.", "Both A and R are true, but R is not the correct explanation of A.", "A is true, but R is false.", "A is false, but R is true."].',
+  mcq: 'Multiple Choice Question (type: "mcq"): Crisp, examination-oriented stem with exactly 4 plausible, distinct options and one unambiguously correct answer.',
+  match:
+    'Match the Following (type: "match"): Provide 3 to 5 meaningful pairs ({ left, right }) representing Column A and Column B grounded in the text, with a short crisp stem (e.g., "Match Column A with Column B:") and correctAnswer="match_pairs".',
+  true_false:
+    'True or False (type: "true_false"): One precise, unambiguous factual or analytical statement; correctAnswer must be strictly "True" or "False" (include a balanced mix of True and False).',
 };
 
 const DIFFICULTY_GUIDANCE = {
   easy: `DIFFICULTY LEVEL: EASY
-- Focus on direct factual recall, clear definitions, names, dates, and basic standalone concepts.
-- Use straightforward, unambiguous MCQ stems and clearly distinct distractors from the text.`,
+- Test basic understanding and direct facts (definitions, key names, dates, core functions).
+- Keep questions concise, crisp, and straightforward with clearly distinct distractors.`,
 
   medium: `DIFFICULTY LEVEL: MEDIUM
-- Focus on conceptual understanding, relationships between facts, and straightforward applications.
-- Use moderate distractors that require understanding the passage rather than superficial word matching.`,
+- Test conceptual understanding, comparisons, and cause-and-effect connections across the text.
+- Use plausible distractors from related concepts in the same PDF.`,
 
   hard: `DIFFICULTY LEVEL: HARD
-- Require multi-concept integration, analytical comparisons, scenario-based application, and statement-based MCQs.
-- Use plausible, closely related distractors grounded in the text.`,
+- Test analytical reasoning and multi-concept synthesis across facts, comparisons, and practical scenarios.
+- For MCQ: use analytical comparisons, scenario-based items, or 2-statement checks.
+- For Match: connect multi-concept roles, mechanisms, or categories.
+- For True/False: craft precise comparative or conditional statements (never simple surface recall).`,
 
   very_hard: `DIFFICULTY LEVEL: VERY HARD — ELITE COMPETITIVE EXAMINATION STANDARD (UPSC Civil Services, SSC CGL, Banking, State PSC)
-You MUST craft genuinely challenging questions matching premier Indian & international competitive examinations:
-- Prioritize:
-  1. Multi-statement evaluation MCQs (e.g., "Consider the following statements regarding X:\n1. ...\n2. ...\n3. ...\nWhich of the statements given above is/are correct?" with options like "1 and 2 only", "2 and 3 only", "1 and 3 only", "1, 2 and 3" OR "Only one", "Only two", "All three", "None").
-  2. Assertion (A) and Reason (R) questions testing subtle causal links vs. merely true-but-unrelated statements.
-  3. Multi-concept integration, logical inferences strictly supported by the text, exception-based questions ("Which of the following is NOT...", "Except..."), unfamiliar scenario applications, and advanced factual/conceptual comparisons.
+You MUST craft genuinely challenging questions using ONLY the 3 allowed types ("mcq", "match", "true_false"):
+- For "mcq":
+  * Write crisp UPSC/SSC-style multi-statement evaluation questions (e.g., "Consider the following statements regarding X:\n1. ...\n2. ...\n3. ...\nWhich of the statements given above is/are correct?" with options like "1 and 2 only", "2 and 3 only", "1 and 3 only", "1, 2 and 3"), OR
+  * Frame Assertion (A) / Reason (R) evaluations inside "mcq" with the 4 standard A/B/C/D options, OR
+  * Craft inference, exception ("Which of the following is NOT..."), unfamiliar scenario, or subtle comparative questions with closely related distractors that avoid obvious elimination patterns.
+- For "match":
+  * Create 4-pair analytical or conceptual matching sets requiring careful interpretation (not trivial 1-word definitions).
+- For "true_false":
+  * Write one precise, high-discrimination analytical/conditional statement testing subtle conceptual distinctions, exceptions, or cause-effect reversals (never trivial surface trivia or misleading phrasing).
 - STRICT VERY HARD RULES:
-  * Do NOT create simple 1-step recall, basic definitions, or trivial True/False / Fill-in-the-blank questions.
-  * Distractors must be closely related and eliminate trivial guessing (avoid obvious elimination patterns).
-  * NEVER invent outside facts or fabricate interpretations. Clearly distinguish source-stated facts from valid logical inferences.
-  * Explanations MUST explain both why the correct option is right and why key distracting statements/options are incorrect based on the PDF.
-  * If the provided text lacks enough interconnected concepts for genuine VERY HARD questions, return FEWER questions (or even 0) rather than downgrading to ordinary questions.`,
+  * Keep wording crisp, concise, and free of lengthy unnecessary preambles.
+  * NEVER invent outside facts. Explicitly distinguish source-stated facts from valid logical inferences.
+  * Explanations MUST concisely show why the correct answer is right and why key distractors/statements are wrong.
+  * If the provided text lacks sufficient depth for genuine VERY HARD questions, return FEWER questions (or 0) rather than downgrading to ordinary questions.`,
 };
 
 const GENERATION_SCHEMA = {
@@ -56,11 +60,8 @@ const GENERATION_SCHEMA = {
           type: { type: Type.STRING },
           difficulty: { type: Type.STRING },
           question: { type: Type.STRING },
-          assertion: { type: Type.STRING },
-          reason: { type: Type.STRING },
           options: { type: Type.ARRAY, items: { type: Type.STRING } },
           correctAnswer: { type: Type.STRING },
-          acceptedAnswers: { type: Type.ARRAY, items: { type: Type.STRING } },
           pairs: {
             type: Type.ARRAY,
             items: {
@@ -103,7 +104,6 @@ const VERIFICATION_SCHEMA = {
           isSupported: { type: Type.BOOLEAN },
           isUnambiguous: { type: Type.BOOLEAN },
           matchesDifficulty: { type: Type.BOOLEAN },
-          assessedDifficulty: { type: Type.STRING },
           reason: { type: Type.STRING },
         },
         required: ['index', 'isSupported', 'isUnambiguous', 'matchesDifficulty', 'reason'],
@@ -145,7 +145,7 @@ function classifyGeminiError(err) {
       status: 429,
       code: 'RATE_LIMIT',
       message:
-        'Gemini API rate limit or quota exceeded. Please wait briefly and try again, or switch to the Rule-Based fallback engine.',
+        'Gemini API rate limit or quota exceeded. Please wait briefly and try again.',
     };
   }
   if (status === 404 || /not found|not supported/i.test(rawMsg)) {
@@ -159,13 +159,13 @@ function classifyGeminiError(err) {
     return {
       status: 503,
       code: 'SERVICE_UNAVAILABLE',
-      message: 'Gemini API is temporarily overloaded. Please retry shortly or use Rule-Based mode.',
+      message: 'Gemini API is temporarily overloaded. Please retry shortly.',
     };
   }
   return {
     status: 502,
     code: 'AI_UPSTREAM_ERROR',
-    message: 'Failed to generate questions from Gemini AI. You can retry or switch to Rule-Based fallback mode.',
+    message: 'Failed to generate questions from Gemini AI. Please retry.',
   };
 }
 
@@ -243,11 +243,13 @@ function parseJsonSafe(text) {
 
 /**
  * Generate & deterministically validate quiz questions for a chunk of PDF pages using Gemini.
+ * Strictly supports only: mcq, match, true_false.
  */
 export async function generateChunkWithGemini({
   pages,
+  pdfId = null,
   questionCount = 5,
-  questionTypes = ['mcq', 'fill_blank', 'true_false', 'direct', 'match', 'conceptual'],
+  questionTypes = ALLOWED_QUESTION_TYPES,
   difficulty = 'medium',
   excludeQuestions = [],
   excludeSignatures = [],
@@ -256,23 +258,19 @@ export async function generateChunkWithGemini({
   const ai = getAiClient();
   const model = (modelOverride || process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL).trim();
 
+  const finalTypes = (questionTypes || []).filter((t) => ALLOWED_QUESTION_TYPES.includes(t));
+  if (finalTypes.length === 0) {
+    const err = new Error('At least one valid question type (mcq, match, true_false) is required.');
+    err.status = 400;
+    err.code = 'INVALID_TYPES';
+    throw err;
+  }
+
   const formattedPages = pages
     .map((p) => `=== PAGE ${p.pageNumber} ===\n${p.text}`)
     .join('\n\n');
 
-  const effectiveTypes =
-    difficulty === 'very_hard'
-      ? questionTypes.filter((t) => t !== 'fill_blank' && t !== 'true_false')
-      : questionTypes;
-
-  const finalTypes =
-    effectiveTypes.length > 0
-      ? effectiveTypes
-      : ['mcq', 'conceptual', 'application', 'assertion_reason'];
-
-  const typeInstructions = finalTypes
-    .map((t) => `- ${TYPE_DESCRIPTIONS[t] || t}`)
-    .join('\n');
+  const typeInstructions = finalTypes.map((t) => `- ${TYPE_DESCRIPTIONS[t]}`).join('\n');
 
   const avoidBlock =
     excludeQuestions.length > 0
@@ -285,25 +283,25 @@ export async function generateChunkWithGemini({
   const diffGuide = DIFFICULTY_GUIDANCE[difficulty] || DIFFICULTY_GUIDANCE.medium;
 
   const systemInstruction = `You are a strict academic and competitive examination author.
-Generate high-quality, unambiguous exam questions STRICTLY grounded in the provided PDF text.
+Generate crisp, concise, grammatically exact exam questions STRICTLY grounded in the provided PDF text.
 
 ${diffGuide}
 
 Core Output Rules:
-1. NEVER invent facts, dates, names, or concepts not explicitly supported by the PDF text.
-2. Every question MUST include an exact "sourcePage" (integer matching a === PAGE N === header) and a verbatim "sourceExcerpt" copied directly from that page supporting the answer.
-3. Every question MUST include a non-empty "correctAnswer" string.
-4. For "mcq", "conceptual", "application", and "assertion_reason": ALWAYS provide "options" with exactly 4 unique strings, and set "correctAnswer" to the EXACT string of one of those 4 options.
-5. For "assertion_reason": ALWAYS include both "assertion" and "reason" strings plus the 4 standard options.
-6. For "match": provide 3 to 5 unique items in "pairs" ({ left, right }) and set "correctAnswer" to "match_pairs".
-7. For "fill_blank": include "________" in "question" where the answer belongs.
+1. ALLOWED TYPES ONLY: Every question's "type" MUST be strictly one of: ${finalTypes.join(', ')}. Never output any other type (no fill_blank, no direct short-answer, no separate assertion_reason type).
+2. NEVER invent facts, dates, names, or concepts not supported by the PDF text.
+3. Every question MUST include an exact "sourcePage" (integer matching a === PAGE N === header) and a verbatim "sourceExcerpt" copied directly from that page supporting the answer.
+4. Every question MUST include a concise "explanation" and a non-empty "correctAnswer" string.
+5. For "mcq": ALWAYS provide "options" with exactly 4 unique strings, and set "correctAnswer" to the EXACT string of one of those 4 options.
+6. For "match": ALWAYS provide 3 to 5 unique items in "pairs" ({ left, right }) and set "correctAnswer" to "match_pairs".
+7. For "true_false": ALWAYS set "correctAnswer" to strictly "True" or "False".
 8. Set "difficulty" to "${difficulty}".
-9. If the provided text lacks sufficient material for ${questionCount} distinct questions meeting "${difficulty}" standards, generate FEWER questions rather than creating filler or downgrading difficulty.
-10. Return valid JSON matching the requested schema.`;
+9. Keep question stems crisp and free from unnecessary context or lengthy introductions.
+10. If the provided text lacks sufficient material for ${questionCount} distinct questions meeting "${difficulty}" standards, generate FEWER questions rather than creating filler or downgrading difficulty.`;
 
   const userPrompt = `Requested question count (maximum): ${questionCount}
 Target difficulty: ${difficulty}
-Allowed question types (distribute naturally across these types):
+Allowed question types (use ONLY these):
 ${typeInstructions}
 ${avoidBlock}
 SOURCE PDF CONTENT:
@@ -335,7 +333,7 @@ ${formattedPages}`;
   try {
     parsed = parseJsonSafe(rawResponse.text);
   } catch {
-    const err = new Error('Gemini returned malformed JSON. Retrying or switching to fallback is recommended.');
+    const err = new Error('Gemini returned malformed JSON. Please retry.');
     err.status = 502;
     err.code = 'MALFORMED_JSON';
     throw err;
@@ -346,7 +344,8 @@ ${formattedPages}`;
     rawList,
     pages,
     excludeSignatures,
-    difficulty
+    difficulty,
+    pdfId
   );
 
   return {
@@ -358,7 +357,7 @@ ${formattedPages}`;
 
 /**
  * Independent second-pass verification with Gemini: checks factual support,
- * unambiguity, AND whether actual reasoning complexity meets targetDifficulty.
+ * unambiguity, explicit fact vs inference distinction, AND difficulty alignment.
  */
 export async function verifyQuestionsWithGemini({
   questions,
@@ -382,8 +381,6 @@ export async function verifyQuestionsWithGemini({
     type: q.type,
     requestedDifficulty: targetDifficulty || q.difficulty || 'medium',
     question: q.question,
-    assertion: q.assertion || undefined,
-    reason: q.reason || undefined,
     options: q.options || undefined,
     pairs: q.pairs ? q.pairs.map((p) => ({ left: p.left, right: p.right })) : undefined,
     correctAnswer: q.correctAnswer,
@@ -392,17 +389,17 @@ export async function verifyQuestionsWithGemini({
   }));
 
   const diffAuditInstruction = targetDifficulty
-    ? `3. Mark matchesDifficulty=true ONLY if the question is appropriate for "${targetDifficulty}" level:
-   - easy: direct factual recall or definitions.
-   - medium: conceptual understanding, cause-effect, or connecting facts from the text.
-   - hard: multi-concept analysis, scenario application, statement-based evaluation, or comparisons.
-   - very_hard: elite competitive exam standard (UPSC/SSC/Banking/State PSC) requiring multi-statement evaluation, Assertion-Reason causal testing, multi-step inference, exception analysis, or subtle closely-related distractors. Simple 1-step factual recall MUST be marked matchesDifficulty=false for very_hard.`
+    ? `3. Mark matchesDifficulty=true ONLY if the question genuinely matches "${targetDifficulty}" complexity:
+   - easy: basic understanding and direct facts.
+   - medium: conceptual understanding and comparisons.
+   - hard: analytical and multi-concept reasoning.
+   - very_hard: UPSC/SSC CGL/Banking/State PSC standard (multi-statement evaluation, subtle inference, exception analysis, complex conceptual matching, or high-discrimination analytical True/False). Simple surface recall MUST be marked matchesDifficulty=false.`
     : '3. Set matchesDifficulty=true if the question matches its requestedDifficulty.';
 
   const systemInstruction = `You are an independent exam fact-checker and difficulty auditor.
-Compare each question item strictly against the provided SOURCE PDF PAGES (note that Hard and Very Hard questions may synthesize facts across multiple pages):
-1. Mark isSupported=true ONLY if the proposed correctAnswer (and any true statements) is directly and factually supported by the SOURCE PDF PAGES without outside assumptions.
-2. Mark isUnambiguous=true ONLY if the question is clear and has exactly one valid answer among the choices.
+Compare each question item strictly against the provided SOURCE PDF PAGES:
+1. Mark isSupported=true ONLY if the proposed correctAnswer is strictly supported by the SOURCE PDF PAGES (distinguish explicitly stated facts from logical inferences—reject unsupported leaps).
+2. Mark isUnambiguous=true ONLY if the question is crisp, clear, and has exactly one unambiguous correct classification/answer.
 ${diffAuditInstruction}`;
 
   let rawResponse;
@@ -458,7 +455,7 @@ ${diffAuditInstruction}`;
       verified.push({
         ...q,
         verifiedByAI: true,
-        verificationNote: verdict.reason || 'Verified against source page and difficulty standard.',
+        verificationNote: verdict.reason || 'Verified against source text and difficulty standard.',
       });
     } else {
       discardedCount++;
@@ -466,4 +463,66 @@ ${diffAuditInstruction}`;
   });
 
   return { verified, discardedCount, model };
+}
+
+/**
+ * Multimodal Gemini extraction for scanned pages, visual tables, charts, or diagrams.
+ */
+export async function extractVisualPageWithGemini({
+  pageNumber = 1,
+  imageBase64,
+  mimeType = 'image/png',
+  model: modelOverride,
+}) {
+  const ai = getAiClient();
+  const model = (modelOverride || process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL).trim();
+
+  if (!imageBase64 || typeof imageBase64 !== 'string') {
+    const err = new Error('Page image data is required for visual extraction.');
+    err.status = 400;
+    err.code = 'MISSING_IMAGE';
+    throw err;
+  }
+
+  const prompt = `Transcribe and extract all educational text, headings, tables, and diagram/chart information visible on Page ${pageNumber}.
+Rules:
+1. Reproduce text accurately without inventing or assuming unseen content.
+2. Format tables cleanly using pipe-delimited rows (Col1 | Col2 | Col3).
+3. For diagrams or charts, summarize only the visible labels, values, and explicitly shown relationships in clear factual sentences.
+4. Return plain structured text only.`;
+
+  try {
+    const response = await callGeminiWithRetry(() =>
+      ai.models.generateContent({
+        model,
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              { text: prompt },
+              {
+                inlineData: {
+                  mimeType,
+                  data: imageBase64,
+                },
+              },
+            ],
+          },
+        ],
+        config: { temperature: 0.1 },
+      })
+    );
+
+    return {
+      pageNumber,
+      text: (response.text || '').trim(),
+      model,
+    };
+  } catch (err) {
+    const classified = classifyGeminiError(err);
+    const wrapped = new Error(classified.message);
+    wrapped.status = classified.status;
+    wrapped.code = classified.code;
+    throw wrapped;
+  }
 }

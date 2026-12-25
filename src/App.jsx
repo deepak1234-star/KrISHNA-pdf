@@ -11,9 +11,12 @@ import QuizRunnerView from './components/QuizRunnerView.jsx';
 import ResultsReviewView from './components/ResultsReviewView.jsx';
 import Sidebar from './components/Sidebar.jsx';
 import { gradeQuizAttempt } from './engine/grader.js';
-import { generateQuizFromPages } from './engine/questionGenerator.js';
 import { extractKnowledgeBase } from './engine/textAnalysis.js';
-import { fetchAiStatus, generateAiQuizFromPages } from './services/aiQuizClient.js';
+import {
+  ALLOWED_AI_TYPES,
+  fetchAiStatus,
+  generateAiQuizFromPages,
+} from './services/aiQuizClient.js';
 import {
   clearAllAttempts,
   deleteAttempt,
@@ -31,15 +34,8 @@ import {
   saveQuiz,
 } from './services/db.js';
 import { extractPdfFromFile } from './services/pdfExtractor.js';
-import {
-  clearActiveSession,
-  createActiveSession,
-  loadActiveSession,
-  saveActiveSession,
-} from './utils/examSession.js';
+import { clearActiveSession, createActiveSession, loadActiveSession, saveActiveSession } from './utils/examSession.js';
 import { downloadJsonFile } from './utils/formatters.js';
-
-const RULE_ONLY_TYPES = new Set(['mcq', 'fill_blank', 'true_false', 'direct', 'match']);
 
 export default function App() {
   const [activeView, setActiveView] = useState('dashboard');
@@ -56,6 +52,7 @@ export default function App() {
     fileName: '',
     currentPage: 0,
     totalPages: 0,
+    message: '',
   });
   const [uploadError, setUploadError] = useState(null);
 
@@ -113,30 +110,36 @@ export default function App() {
     };
   }, []);
 
-  const handleUploadPdf = async (file) => {
+  const handleUploadPdf = async (file, extractionOptions = {}) => {
     setUploadError(null);
     setExtractingState({
       active: true,
       fileName: file.name,
       currentPage: 0,
       totalPages: 0,
+      message: `Opening "${file.name}"...`,
     });
 
     try {
-      const extracted = await extractPdfFromFile(file, (curr, total) => {
-        setExtractingState({
-          active: true,
-          fileName: file.name,
-          currentPage: curr,
-          totalPages: total,
-        });
-      });
+      const extracted = await extractPdfFromFile(
+        file,
+        (prog) => {
+          setExtractingState({
+            active: true,
+            fileName: file.name,
+            currentPage: prog.currentPage || 0,
+            totalPages: prog.totalPages || 0,
+            message: prog.message || `Processing "${file.name}"...`,
+          });
+        },
+        extractionOptions
+      );
 
       if (extracted.isScanned) {
         setUploadError({
-          title: `No Extractable Text Found in "${file.name}"`,
+          title: `No Extractable Text Recovered from "${file.name}"`,
           message:
-            'This PDF appears to be a scanned or image-only document without a selectable text layer. Scanned PDFs require OCR (Optical Character Recognition) to convert page images into text before quiz questions can be generated.',
+            'None of the pages yielded readable text via native PDF extraction or OCR. Ensure the scan is legible, enable Gemini Vision for visual/table pages, or review the PDF manually.',
         });
         return null;
       }
@@ -147,6 +150,9 @@ export default function App() {
         fileSize: extracted.fileSize,
         pageCount: extracted.pageCount,
         pages: extracted.pages,
+        pageStatuses: extracted.pageStatuses,
+        processedPagesCount: extracted.processedPagesCount,
+        failedPagesCount: extracted.failedPagesCount,
         fullText: extracted.fullText,
         wordCount: extracted.wordCount,
         charCount: extracted.charCount,
@@ -155,7 +161,15 @@ export default function App() {
 
       setPdfs((prev) => [saved, ...prev]);
       setSelectedPdfId(saved.id);
-      showToast(`Extracted ${saved.pageCount} page(s) from "${saved.name}".`);
+      if (saved.failedPagesCount > 0) {
+        setUploadError({
+          title: `Partial Extraction Notice for "${saved.name}"`,
+          message: `${saved.processedPagesCount} of ${saved.pageCount} page(s) were extracted, while ${saved.failedPagesCount} page(s) could not be read and need OCR or manual review.`,
+        });
+      }
+      showToast(
+        `Extracted ${saved.processedPagesCount}/${saved.pageCount} page(s) from "${saved.name}".`
+      );
       return saved;
     } catch (err) {
       setUploadError({
@@ -164,7 +178,13 @@ export default function App() {
       });
       return null;
     } finally {
-      setExtractingState({ active: false, fileName: '', currentPage: 0, totalPages: 0 });
+      setExtractingState({
+        active: false,
+        fileName: '',
+        currentPage: 0,
+        totalPages: 0,
+        message: '',
+      });
     }
   };
 
@@ -178,56 +198,6 @@ export default function App() {
     showToast('PDF deleted from local library.');
   };
 
-  const runRuleBasedGeneration = async ({
-    pdf,
-    title,
-    questionCount,
-    timeLimitMinutes = null,
-    questionTypes,
-    difficulty,
-    excludeSignatures = [],
-    fallbackReason = null,
-  }) => {
-    const ruleTypes = questionTypes.filter((t) => RULE_ONLY_TYPES.has(t));
-    const effectiveTypes = ruleTypes.length > 0 ? ruleTypes : ['mcq', 'fill_blank', 'true_false'];
-
-    const output = generateQuizFromPages(pdf.pages, {
-      questionCount,
-      questionTypes: effectiveTypes,
-      difficulty,
-      excludeSignatures,
-      pdfName: pdf.name,
-      seed: Date.now() + Math.floor(Math.random() * 100000),
-    });
-
-    const warnings = [...(output.warnings || [])];
-    if (fallbackReason) {
-      warnings.unshift(`Switched to offline Rule-Based fallback (${fallbackReason}).`);
-    }
-
-    if (output.questions.length === 0) {
-      return { quiz: null, warnings };
-    }
-
-    const quizRecord = await saveQuiz({
-      title,
-      pdfId: pdf.id,
-      pdfName: pdf.name,
-      config: {
-        questionCount,
-        timeLimitMinutes,
-        questionTypes: effectiveTypes,
-        difficulty,
-        engineMode: 'rule',
-      },
-      questions: output.questions,
-    });
-
-    setQuizzes((prev) => [quizRecord, ...prev]);
-    showToast(`Generated ${quizRecord.questions.length} question(s) (Rule-Based).`);
-    return { quiz: quizRecord, warnings };
-  };
-
   const handleGenerateQuiz = async ({
     pdf,
     title,
@@ -235,23 +205,12 @@ export default function App() {
     timeLimitMinutes = null,
     questionTypes,
     difficulty,
-    engineMode = 'rule',
     verifyAnswers = true,
-    autoFallback = true,
     excludeSignatures = [],
     excludeQuestions = [],
   }) => {
-    if (engineMode !== 'ai') {
-      return runRuleBasedGeneration({
-        pdf,
-        title,
-        questionCount,
-        timeLimitMinutes,
-        questionTypes,
-        difficulty,
-        excludeSignatures,
-      });
-    }
+    const validTypes = (questionTypes || []).filter((t) => ALLOWED_AI_TYPES.includes(t));
+    const effectiveTypes = validTypes.length > 0 ? validTypes : ALLOWED_AI_TYPES;
 
     setAiGenerating(true);
     setAiProgress({
@@ -266,8 +225,9 @@ export default function App() {
       const output = await generateAiQuizFromPages(
         pdf.pages,
         {
+          pdfId: pdf.id,
           questionCount,
-          questionTypes,
+          questionTypes: effectiveTypes,
           difficulty,
           verifyAnswers,
           excludeSignatures,
@@ -278,19 +238,10 @@ export default function App() {
       );
 
       if (output.questions.length === 0) {
-        if (autoFallback) {
-          return runRuleBasedGeneration({
-            pdf,
-            title,
-            questionCount,
-            timeLimitMinutes,
-            questionTypes,
-            difficulty,
-            excludeSignatures,
-            fallbackReason: 'Gemini returned 0 verified questions for these settings',
-          });
-        }
-        return { quiz: null, warnings: output.warnings };
+        const msg =
+          (output.warnings && output.warnings[0]) ||
+          'Gemini could not extract enough verifiable questions from this PDF for the selected settings.';
+        return { quiz: null, warnings: output.warnings, error: msg };
       }
 
       const quizRecord = await saveQuiz({
@@ -300,7 +251,7 @@ export default function App() {
         config: {
           questionCount,
           timeLimitMinutes,
-          questionTypes,
+          questionTypes: effectiveTypes,
           difficulty,
           engineMode: 'ai',
           model: output.model || aiStatus.model || 'gemini-3.5-flash',
@@ -309,20 +260,9 @@ export default function App() {
       });
 
       setQuizzes((prev) => [quizRecord, ...prev]);
-      showToast(`Generated ${quizRecord.questions.length} AI question(s).`);
+      showToast(`Generated ${quizRecord.questions.length} Gemini AI question(s).`);
       return { quiz: quizRecord, warnings: output.warnings };
     } catch (err) {
-      if (autoFallback) {
-        return runRuleBasedGeneration({
-          pdf,
-          title,
-          questionCount,
-          questionTypes,
-          difficulty,
-          excludeSignatures,
-          fallbackReason: err.message || 'AI request failed',
-        });
-      }
       return { error: err.message || 'Gemini AI generation failed.' };
     } finally {
       setAiGenerating(false);
@@ -336,43 +276,26 @@ export default function App() {
       .filter(Boolean);
     const excludeQuestions = existingQuiz.questions.map((q) => q.question).filter(Boolean);
     const baseTitle = existingQuiz.title.replace(/\s*\(New Set\)$/, '');
+    const savedTypes = (existingQuiz.config?.questionTypes || ALLOWED_AI_TYPES).filter((t) =>
+      ALLOWED_AI_TYPES.includes(t)
+    );
 
     const res = await handleGenerateQuiz({
       pdf: linkedPdf,
       title: `${baseTitle} (New Set)`,
       questionCount: existingQuiz.config?.questionCount || existingQuiz.questions.length,
-      questionTypes: existingQuiz.config?.questionTypes || [
-        'mcq',
-        'fill_blank',
-        'true_false',
-        'direct',
-        'match',
-      ],
+      timeLimitMinutes: existingQuiz.config?.timeLimitMinutes ?? null,
+      questionTypes: savedTypes.length > 0 ? savedTypes : ALLOWED_AI_TYPES,
       difficulty: existingQuiz.config?.difficulty || 'medium',
-      engineMode:
-        existingQuiz.config?.engineMode === 'ai' && aiStatus.aiConfigured ? 'ai' : 'rule',
       verifyAnswers: true,
-      autoFallback: true,
       excludeSignatures,
       excludeQuestions,
     });
 
-    if (!res?.quiz) {
-      await handleGenerateQuiz({
-        pdf: linkedPdf,
-        title: `${baseTitle} (New Set)`,
-        questionCount: existingQuiz.config?.questionCount || existingQuiz.questions.length,
-        questionTypes: existingQuiz.config?.questionTypes || [
-          'mcq',
-          'fill_blank',
-          'true_false',
-          'direct',
-          'match',
-        ],
-        difficulty: existingQuiz.config?.difficulty || 'medium',
-        engineMode: 'rule',
-        excludeSignatures: [],
-      });
+    if (res?.error) {
+      showToast(res.error);
+    } else if (!res?.quiz) {
+      showToast('No additional distinct questions could be generated from this PDF.');
     }
   };
 
@@ -617,12 +540,12 @@ export default function App() {
             {aiStatus.aiConfigured ? (
               <span className="hidden items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-3 py-1 text-xs font-medium text-indigo-700 sm:inline-flex">
                 <Sparkles className="h-3.5 w-3.5" />
-                Gemini AI Ready ({aiStatus.model}) • Offline Fallback
+                Gemini AI Ready ({aiStatus.model})
               </span>
             ) : (
-              <span className="hidden items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-xs font-medium text-emerald-700 sm:inline-flex">
+              <span className="hidden items-center gap-1.5 rounded-full border border-amber-200 bg-amber-50 px-3 py-1 text-xs font-medium text-amber-800 sm:inline-flex">
                 <ShieldCheck className="h-3.5 w-3.5" />
-                Offline Rule-Based Engine Ready
+                Gemini Server Key Required
               </span>
             )}
           </div>
@@ -701,6 +624,7 @@ export default function App() {
               extractingState={extractingState}
               uploadError={uploadError}
               clearUploadError={() => setUploadError(null)}
+              aiConfigured={aiStatus.aiConfigured}
             />
           ) : activeView === 'generator' ? (
             <QuizGeneratorView

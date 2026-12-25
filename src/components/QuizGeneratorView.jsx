@@ -1,8 +1,8 @@
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   Clock,
-  Cpu,
   FileText,
   Loader2,
   Play,
@@ -13,28 +13,20 @@ import {
   Upload,
 } from 'lucide-react';
 import { useState } from 'react';
-import { DIFFICULTY_LABELS, QUESTION_TYPE_LABELS } from '../utils/formatters.js';
-
-const RULE_TYPES = ['mcq', 'fill_blank', 'true_false', 'direct', 'match'];
-const AI_TYPES = [
-  'mcq',
-  'fill_blank',
-  'true_false',
-  'direct',
-  'match',
-  'conceptual',
-  'application',
-  'assertion_reason',
-];
+import {
+  ACTIVE_QUESTION_TYPES,
+  DIFFICULTY_LABELS,
+  QUESTION_TYPE_LABELS,
+} from '../utils/formatters.js';
 
 const DIFFICULTIES = [
-  { id: 'easy', label: 'Easy', desc: 'Direct facts, definitions, names & dates' },
-  { id: 'medium', label: 'Medium', desc: 'Conceptual connections & moderate distractors' },
-  { id: 'hard', label: 'Hard', desc: 'Multi-concept analysis & scenario applications' },
+  { id: 'easy', label: 'Easy', desc: 'Basic understanding and direct facts' },
+  { id: 'medium', label: 'Medium', desc: 'Conceptual understanding and comparisons' },
+  { id: 'hard', label: 'Hard', desc: 'Analytical and multi-concept questions' },
   {
     id: 'very_hard',
     label: 'Very Hard',
-    desc: 'Elite competitive standard (UPSC / SSC / Banking / State PSC)',
+    desc: 'UPSC, SSC CGL, Banking & State PSC competitive standard',
   },
 ];
 
@@ -60,19 +52,10 @@ export default function QuizGeneratorView({
   const [customTitle, setCustomTitle] = useState(null);
   const [questionCountInput, setQuestionCountInput] = useState('10');
   const [timeLimitInput, setTimeLimitInput] = useState('15');
-  const [userPickedEngine, setUserPickedEngine] = useState(null);
-  const [selectedTypes, setSelectedTypes] = useState([
-    'mcq',
-    'fill_blank',
-    'true_false',
-    'direct',
-    'match',
-    'conceptual',
-  ]);
+  const [selectedTypes, setSelectedTypes] = useState(ACTIVE_QUESTION_TYPES);
   const [difficulty, setDifficulty] = useState('medium');
   const [mode, setMode] = useState('exam');
   const [verifyAnswers, setVerifyAnswers] = useState(true);
-  const [autoFallback, setAutoFallback] = useState(true);
   const [showTextPreview, setShowTextPreview] = useState(false);
 
   const [generatedResult, setGeneratedResult] = useState(null);
@@ -80,10 +63,7 @@ export default function QuizGeneratorView({
   const [usedQuestions, setUsedQuestions] = useState([]);
   const [errorMsg, setErrorMsg] = useState('');
 
-  const engineMode = userPickedEngine ?? (aiStatus.aiConfigured ? 'ai' : 'rule');
-  const availableTypes = engineMode === 'ai' ? AI_TYPES : RULE_TYPES;
-  const activeTypes = selectedTypes.filter((t) => availableTypes.includes(t));
-
+  const activeTypes = selectedTypes.filter((t) => ACTIVE_QUESTION_TYPES.includes(t));
   const title = customTitle !== null ? customTitle : defaultTitle;
 
   const parsedCount = isPositiveWholeNumber(questionCountInput)
@@ -93,7 +73,6 @@ export default function QuizGeneratorView({
     ? Number.parseInt(timeLimitInput.trim(), 10)
     : null;
 
-  // Content feasibility check based on extracted PDF size
   const estimatedFeasibleMax = selectedPdf
     ? Math.max(4, Math.floor((selectedPdf.wordCount || 0) / (difficulty === 'very_hard' ? 38 : 22)))
     : 0;
@@ -109,37 +88,13 @@ export default function QuizGeneratorView({
     setErrorMsg('');
   };
 
-  const handleSwitchEngine = (nextEngine) => {
-    setUserPickedEngine(nextEngine);
-    setErrorMsg('');
-    if (nextEngine === 'ai') {
-      setSelectedTypes((prev) => (prev.length === 0 ? ['mcq', 'conceptual', 'true_false'] : prev));
-    } else {
-      setSelectedTypes((prev) => {
-        const kept = prev.filter((t) => RULE_TYPES.includes(t));
-        return kept.length > 0 ? kept : ['mcq', 'fill_blank', 'true_false'];
-      });
-    }
-  };
-
-  const handleSelectDifficulty = (nextDiff) => {
-    setDifficulty(nextDiff);
-    if (nextDiff === 'very_hard' && engineMode === 'ai') {
-      // Ensure analytical/competitive formats are active for Very Hard
-      setSelectedTypes((prev) => {
-        const merged = new Set([...prev, 'mcq', 'conceptual', 'application', 'assertion_reason']);
-        return Array.from(merged);
-      });
-    }
-  };
-
   const toggleType = (typeId) => {
     setSelectedTypes((prev) =>
       prev.includes(typeId) ? prev.filter((t) => t !== typeId) : [...prev, typeId]
     );
   };
 
-  const runGeneration = async (targetEngine, isRegenerate = false) => {
+  const runGeneration = async (isRegenerate = false) => {
     setErrorMsg('');
     if (!selectedPdf) {
       setErrorMsg('Please upload or select a PDF first.');
@@ -153,14 +108,8 @@ export default function QuizGeneratorView({
       setErrorMsg('Exam time limit must be a positive whole number of minutes (1 or greater).');
       return;
     }
-
-    const typesForRun =
-      targetEngine === 'ai'
-        ? activeTypes
-        : activeTypes.filter((t) => RULE_TYPES.includes(t));
-
-    if (typesForRun.length === 0) {
-      setErrorMsg('Select at least one question type.');
+    if (activeTypes.length === 0) {
+      setErrorMsg('Select at least one question type (MCQ, Match the Following, or True / False).');
       return;
     }
 
@@ -172,11 +121,9 @@ export default function QuizGeneratorView({
       title: title.trim() || `${selectedPdf.name.replace(/\.pdf$/i, '')} Quiz`,
       questionCount: parsedCount,
       timeLimitMinutes: mode === 'exam' ? parsedTimeLimit : null,
-      questionTypes: typesForRun,
+      questionTypes: activeTypes,
       difficulty,
-      engineMode: targetEngine,
       verifyAnswers,
-      autoFallback,
       excludeSignatures: excludeSigs,
       excludeQuestions: excludeQs,
     });
@@ -202,7 +149,7 @@ export default function QuizGeneratorView({
       setGeneratedResult(result);
       if (isRegenerate && excludeSigs.length > 0) {
         setErrorMsg(
-          'All distinct factual items for these settings were already used in the previous set. Click "Generate Quiz" again to generate a fresh batch.'
+          'All distinct factual questions for these settings were already generated in the previous set. Click "Generate Quiz" again to generate a fresh set.'
         );
         setUsedSignatures([]);
         setUsedQuestions([]);
@@ -210,12 +157,16 @@ export default function QuizGeneratorView({
     }
   };
 
+  const failedPagesCount =
+    selectedPdf?.failedPagesCount ??
+    (selectedPdf?.pageStatuses || []).filter((s) => s.method === 'failed').length;
+
   return (
     <div className="space-y-6">
       <div>
         <h1 className="text-xl font-bold text-slate-900">Quiz Generator</h1>
         <p className="text-sm text-slate-600">
-          Configure custom question count, exam duration, difficulty tier, and generation mode.
+          Powered exclusively by Google Gemini AI. Generate verified MCQs, Match the Following, and True / False questions strictly from your PDF.
         </p>
       </div>
 
@@ -224,7 +175,7 @@ export default function QuizGeneratorView({
           <FileText className="mx-auto h-10 w-10 text-slate-300" />
           <h2 className="mt-3 text-base font-semibold text-slate-900">No PDFs Available</h2>
           <p className="mt-1 text-sm text-slate-600">
-            Upload a text-based PDF first to extract study content and generate questions.
+            Upload a PDF first to extract study content and generate Gemini AI quizzes.
           </p>
           <div className="mt-4 flex justify-center gap-3">
             <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700">
@@ -254,107 +205,23 @@ export default function QuizGeneratorView({
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
           {/* Configuration Form */}
           <div className="space-y-5 rounded-xl border border-slate-200 bg-white p-5 lg:col-span-2">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
               <div className="flex items-center gap-2">
                 <Sliders className="h-4 w-4 text-indigo-600" />
                 <h2 className="text-base font-semibold text-slate-900">Quiz Configuration</h2>
               </div>
-              {aiStatus.model && (
-                <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-[11px] font-medium text-indigo-700">
-                  Model: {aiStatus.model}
-                </span>
-              )}
-            </div>
-
-            {/* Generation Engine Selector */}
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 uppercase">
-                Generation Engine
-              </label>
-              <div className="mt-2 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                <button
-                  type="button"
-                  onClick={() => handleSwitchEngine('ai')}
-                  className={`flex items-start gap-3 rounded-xl border p-3 text-left transition-colors ${
-                    engineMode === 'ai'
-                      ? 'border-indigo-600 bg-indigo-50/70'
-                      : 'border-slate-200 bg-white hover:bg-slate-50'
-                  }`}
-                >
-                  <Sparkles
-                    className={`mt-0.5 h-4 w-4 shrink-0 ${
-                      engineMode === 'ai' ? 'text-indigo-600' : 'text-slate-400'
-                    }`}
-                  />
-                  <div>
-                    <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
-                      Gemini AI Mode
-                      {aiStatus.aiConfigured ? (
-                        <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
-                          Ready
-                        </span>
-                      ) : (
-                        <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
-                          Server Key Needed
-                        </span>
-                      )}
-                    </div>
-                    <p className="mt-0.5 text-[11px] text-slate-600">
-                      8 question types &amp; competitive-exam Very Hard reasoning with verification.
-                    </p>
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => handleSwitchEngine('rule')}
-                  className={`flex items-start gap-3 rounded-xl border p-3 text-left transition-colors ${
-                    engineMode === 'rule'
-                      ? 'border-slate-900 bg-slate-50'
-                      : 'border-slate-200 bg-white hover:bg-slate-50'
-                  }`}
-                >
-                  <Cpu
-                    className={`mt-0.5 h-4 w-4 shrink-0 ${
-                      engineMode === 'rule' ? 'text-slate-800' : 'text-slate-400'
-                    }`}
-                  />
-                  <div>
-                    <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
-                      Rule-Based Mode
-                      <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
-                        Offline
-                      </span>
-                    </div>
-                    <p className="mt-0.5 text-[11px] text-slate-600">
-                      Instant browser-only NLP engine (5 types) with zero external API calls.
-                    </p>
-                  </div>
-                </button>
+              <div className="flex items-center gap-2">
+                {aiStatus.aiConfigured ? (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-700">
+                    <Sparkles className="h-3 w-3" />
+                    Gemini AI ({aiStatus.model || 'gemini-3.5-flash'})
+                  </span>
+                ) : (
+                  <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800">
+                    Server GEMINI_API_KEY Needed
+                  </span>
+                )}
               </div>
-
-              {engineMode === 'ai' && (
-                <div className="mt-2.5 flex flex-wrap items-center gap-4 rounded-lg border border-slate-100 bg-slate-50 px-3 py-2 text-xs text-slate-600">
-                  <label className="flex cursor-pointer items-center gap-2">
-                    <input
-                      type="checkbox"
-                      checked={verifyAnswers}
-                      onChange={(e) => setVerifyAnswers(e.target.checked)}
-                      className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600"
-                    />
-                    <span>Independently verify answers &amp; difficulty against PDF</span>
-                  </label>
-                  <label className="flex cursor-pointer items-center gap-2">
-                    <input
-                      type="checkbox"
-                      checked={autoFallback}
-                      onChange={(e) => setAutoFallback(e.target.checked)}
-                      className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600"
-                    />
-                    <span>Auto-fallback to Rule-Based if AI fails</span>
-                  </label>
-                </div>
-              )}
             </div>
 
             {/* PDF Selection */}
@@ -382,6 +249,15 @@ export default function QuizGeneratorView({
                   {showTextPreview ? 'Hide Text Preview' : 'Preview Extracted Text'}
                 </button>
               </div>
+
+              {failedPagesCount > 0 && (
+                <div className="mt-2 flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+                  <span>
+                    {failedPagesCount} page(s) in this PDF could not be extracted and require OCR or manual review (view details in PDF Library).
+                  </span>
+                </div>
+              )}
 
               {showTextPreview && selectedPdf && (
                 <div className="custom-scrollbar mt-3 max-h-48 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs leading-relaxed whitespace-pre-wrap text-slate-700">
@@ -431,26 +307,26 @@ export default function QuizGeneratorView({
                 <strong>{selectedPdf.wordCount.toLocaleString()}</strong> words (~
                 {estimatedFeasibleMax} distinct high-quality questions estimated at{' '}
                 <strong>{DIFFICULTY_LABELS[difficulty]}</strong> difficulty). Fewer questions will
-                be generated if needed rather than adding filler.
+                be returned if needed rather than adding filler.
               </div>
             )}
 
-            {/* Question Types */}
+            {/* Strictly Three Question Types */}
             <div>
               <div className="flex items-center justify-between">
                 <label className="block text-xs font-semibold text-slate-700 uppercase">
-                  3. Question Types
+                  3. Question Types (3 Supported Formats)
                 </label>
                 <button
                   type="button"
-                  onClick={() => setSelectedTypes(availableTypes)}
+                  onClick={() => setSelectedTypes(ACTIVE_QUESTION_TYPES)}
                   className="text-xs font-medium text-indigo-600 hover:text-indigo-700"
                 >
                   Select All
                 </button>
               </div>
-              <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2 md:grid-cols-3">
-                {availableTypes.map((typeId) => {
+              <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                {ACTIVE_QUESTION_TYPES.map((typeId) => {
                   const checked = activeTypes.includes(typeId);
                   return (
                     <label
@@ -490,7 +366,7 @@ export default function QuizGeneratorView({
                     <button
                       key={d.id}
                       type="button"
-                      onClick={() => handleSelectDifficulty(d.id)}
+                      onClick={() => setDifficulty(d.id)}
                       className={`rounded-lg border px-2.5 py-2 text-center text-xs font-semibold transition-colors ${
                         isSelected
                           ? activeStyle
@@ -579,6 +455,20 @@ export default function QuizGeneratorView({
               </div>
             </div>
 
+            <div className="rounded-lg border border-slate-100 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+              <label className="flex cursor-pointer items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={verifyAnswers}
+                  onChange={(e) => setVerifyAnswers(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600"
+                />
+                <span>
+                  Independently verify generated answers, source evidence, and difficulty standard against PDF text
+                </span>
+              </label>
+            </div>
+
             {/* AI Generation Progress Bar */}
             {aiGenerating && (
               <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 p-4">
@@ -611,24 +501,9 @@ export default function QuizGeneratorView({
             )}
 
             {errorMsg && (
-              <div className="space-y-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-3 text-xs text-rose-800">
-                <div className="flex items-start gap-2">
-                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                  <span>{errorMsg}</span>
-                </div>
-                {engineMode === 'ai' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      handleSwitchEngine('rule');
-                      runGeneration('rule', false);
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-slate-800"
-                  >
-                    <Cpu className="h-3.5 w-3.5" />
-                    Generate with Offline Rule-Based Fallback
-                  </button>
-                )}
+              <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-3 text-xs text-rose-800">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{errorMsg}</span>
               </div>
             )}
 
@@ -636,7 +511,7 @@ export default function QuizGeneratorView({
               <button
                 type="button"
                 disabled={aiGenerating}
-                onClick={() => runGeneration(engineMode, false)}
+                onClick={() => runGeneration(false)}
                 className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-60"
               >
                 {aiGenerating ? (
@@ -650,7 +525,7 @@ export default function QuizGeneratorView({
               {generatedResult?.quiz && !aiGenerating && (
                 <button
                   type="button"
-                  onClick={() => runGeneration(engineMode, true)}
+                  onClick={() => runGeneration(true)}
                   className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
                 >
                   <RefreshCw className="h-4 w-4" />
@@ -659,56 +534,34 @@ export default function QuizGeneratorView({
               )}
             </div>
 
-            {engineMode === 'ai' && (
-              <p className="text-[11px] text-slate-500">
-                Gemini AI requests run securely on the server using your configured GEMINI_API_KEY and are subject to Google Gemini API rate limits and quotas.
-              </p>
-            )}
+            <p className="text-[11px] text-slate-500">
+              All questions are generated by Gemini AI using your server-side GEMINI_API_KEY and are subject to Google Gemini API rate limits and quotas.
+            </p>
           </div>
 
-          {/* Right Panel: Extracted Facts & Pre-Start Summary */}
+          {/* Right Panel: Extraction Summary & Pre-Start Summary */}
           <div className="space-y-4">
             {selectedPdf && (
               <div className="rounded-xl border border-slate-200 bg-white p-5">
-                <h3 className="text-sm font-semibold text-slate-900">Detected Study Material</h3>
+                <h3 className="text-sm font-semibold text-slate-900">PDF Extraction Status</h3>
                 <p className="mt-0.5 truncate text-xs text-slate-500">{selectedPdf.name}</p>
                 <div className="mt-3 space-y-2 text-xs">
                   <div className="flex justify-between rounded-md bg-slate-50 px-3 py-1.5">
-                    <span className="text-slate-600">Quality Factual Sentences</span>
+                    <span className="text-slate-600">Pages Processed</span>
                     <span className="font-semibold text-slate-900">
-                      {selectedPdf.stats?.qualitySentences ?? '—'}
+                      {selectedPdf.processedPagesCount ?? selectedPdf.pageCount} /{' '}
+                      {selectedPdf.pageCount}
                     </span>
                   </div>
                   <div className="flex justify-between rounded-md bg-slate-50 px-3 py-1.5">
-                    <span className="text-slate-600">Definitions &amp; Terms</span>
+                    <span className="text-slate-600">Extracted Words</span>
                     <span className="font-semibold text-slate-900">
-                      {selectedPdf.stats?.definitionsCount ?? 0}
+                      {(selectedPdf.wordCount || 0).toLocaleString()}
                     </span>
                   </div>
                   <div className="flex justify-between rounded-md bg-slate-50 px-3 py-1.5">
-                    <span className="text-slate-600">Dates &amp; Events</span>
-                    <span className="font-semibold text-slate-900">
-                      {selectedPdf.stats?.datesCount ?? 0}
-                    </span>
-                  </div>
-                  <div className="flex justify-between rounded-md bg-slate-50 px-3 py-1.5">
-                    <span className="text-slate-600">People &amp; Attributions</span>
-                    <span className="font-semibold text-slate-900">
-                      {selectedPdf.stats?.peopleCount ?? 0}
-                    </span>
-                  </div>
-                  <div className="flex justify-between rounded-md bg-slate-50 px-3 py-1.5">
-                    <span className="text-slate-600">Places &amp; Capitals</span>
-                    <span className="font-semibold text-slate-900">
-                      {selectedPdf.stats?.placesCount ?? 0}
-                    </span>
-                  </div>
-                  <div className="flex justify-between rounded-md bg-slate-50 px-3 py-1.5">
-                    <span className="text-slate-600">Quantities &amp; Functions</span>
-                    <span className="font-semibold text-slate-900">
-                      {(selectedPdf.stats?.quantitiesCount ?? 0) +
-                        (selectedPdf.stats?.functionsCount ?? 0)}
-                    </span>
+                    <span className="text-slate-600">Pages Needing Review</span>
+                    <span className="font-semibold text-slate-900">{failedPagesCount}</span>
                   </div>
                 </div>
               </div>
@@ -752,9 +605,7 @@ export default function QuizGeneratorView({
                     <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600">
                       <ShieldCheck className="h-3.5 w-3.5 text-indigo-600" />
                       <span>
-                        {generatedResult.quiz.config?.engineMode === 'ai'
-                          ? `Generated via ${generatedResult.quiz.config?.model || 'Gemini AI'}`
-                          : 'Generated via Offline Rule-Based Engine'}
+                        Generated via {generatedResult.quiz.config?.model || 'Gemini AI'}
                       </span>
                     </div>
 

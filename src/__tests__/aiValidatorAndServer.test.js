@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import { POST as extractVisualHandler } from '../../api/extract-visual.js';
 import { POST as generateQuizHandler } from '../../api/generate-quiz.js';
 import { GET as healthHandler } from '../../api/health.js';
 import {
+  ALLOWED_QUESTION_TYPES,
   isExcerptGrounded,
   validateAndDeduplicateQuestions,
   validateQuestionCandidate,
@@ -16,17 +18,21 @@ const SAMPLE_PAGES = [
   },
   {
     pageNumber: 2,
-    text: 'In 1928, Alexander Fleming discovered penicillin at St. Mary Hospital. Penicillin inhibits bacterial cell wall synthesis.',
+    text: 'In 1928, Alexander Fleming discovered penicillin at St. Mary Hospital. Penicillin inhibits bacterial cell wall synthesis, whereas mitochondria generate cellular ATP.',
   },
 ];
 
-describe('AI Question Validation Layer', () => {
-  it('accepts valid grounded questions across all 8 types including conceptual, application, and assertion_reason', () => {
+describe('AI Question Validation Layer (Strictly 3 Question Types)', () => {
+  it('enforces ALLOWED_QUESTION_TYPES to strictly mcq, match, and true_false', () => {
+    expect(ALLOWED_QUESTION_TYPES).toEqual(['mcq', 'match', 'true_false']);
+  });
+
+  it('accepts valid grounded questions across mcq, match, and true_false with pdfId tracking', () => {
     const raw = [
       {
         type: 'mcq',
         difficulty: 'easy',
-        question: 'Where does photosynthesis occur in plant cells?',
+        question: 'Where does photosynthesis convert light energy into chemical energy?',
         options: ['Chloroplasts', 'Mitochondria', 'Ribosomes', 'Lysosomes'],
         correctAnswer: 'Chloroplasts',
         explanation: 'Photosynthesis takes place inside chloroplasts.',
@@ -34,58 +40,60 @@ describe('AI Question Validation Layer', () => {
         sourceExcerpt: 'Photosynthesis converts light energy into chemical energy inside chloroplasts.',
       },
       {
-        type: 'conceptual',
+        type: 'match',
         difficulty: 'medium',
-        question: 'Why does chlorophyll appear green to the human eye based on the text?',
-        options: [
-          'It absorbs mainly blue and red wavelengths and reflects green light.',
-          'It absorbs only green wavelengths of sunlight.',
-          'It emits chemical energy as green photons.',
-          'It stores penicillin inside plant vacuoles.',
+        question: 'Match each biological agent or organelle with its documented role:',
+        pairs: [
+          { left: 'Chloroplasts', right: 'Site of photosynthesis' },
+          { left: 'Chlorophyll', right: 'Absorbs blue and red wavelengths' },
+          { left: 'Penicillin', right: 'Inhibits bacterial cell wall synthesis' },
         ],
-        correctAnswer: 'It absorbs mainly blue and red wavelengths and reflects green light.',
-        explanation: 'Chlorophyll absorbs blue and red wavelengths rather than green.',
+        explanation: 'Each pair directly matches facts on Pages 1 and 2.',
         sourcePage: 1,
         sourceExcerpt: 'Chlorophyll absorbs mainly blue and red wavelengths of sunlight.',
       },
       {
-        type: 'application',
-        difficulty: 'hard',
-        question: 'If a bacterial infection relies on building a cell wall, which compound from the text would disrupt it?',
-        options: ['Penicillin', 'Chlorophyll', 'Glucose', 'ATP'],
-        correctAnswer: 'Penicillin',
-        explanation: 'Penicillin inhibits bacterial cell wall synthesis.',
+        type: 'true_false',
+        difficulty: 'easy',
+        question: 'Alexander Fleming discovered penicillin at St. Mary Hospital in 1928.',
+        correctAnswer: 'True',
+        explanation: 'Page 2 states Alexander Fleming discovered penicillin in 1928 at St. Mary Hospital.',
         sourcePage: 2,
-        sourceExcerpt: 'Penicillin inhibits bacterial cell wall synthesis.',
-      },
-      {
-        type: 'assertion_reason',
-        difficulty: 'hard',
-        question: 'Evaluate Assertion (A) and Reason (R):',
-        assertion: 'Penicillin is effective against bacteria that actively synthesize cell walls.',
-        reason: 'Penicillin inhibits bacterial cell wall synthesis.',
-        options: [
-          'Both A and R are true, and R is the correct explanation of A.',
-          'Both A and R are true, but R is not the correct explanation of A.',
-          'A is true, but R is false.',
-          'A is false, but R is true.',
-        ],
-        correctAnswer: 'Both A and R are true, and R is the correct explanation of A.',
-        explanation: 'Page 2 directly states penicillin inhibits bacterial cell wall synthesis.',
-        sourcePage: 2,
-        sourceExcerpt: 'Penicillin inhibits bacterial cell wall synthesis.',
+        sourceExcerpt: 'In 1928, Alexander Fleming discovered penicillin at St. Mary Hospital.',
       },
     ];
 
-    const { accepted, rejected } = validateAndDeduplicateQuestions(raw, SAMPLE_PAGES);
+    const { accepted, rejected } = validateAndDeduplicateQuestions(
+      raw,
+      SAMPLE_PAGES,
+      [],
+      'medium',
+      'pdf_sample_1'
+    );
     expect(rejected).toHaveLength(0);
-    expect(accepted).toHaveLength(4);
-    expect(accepted.map((q) => q.type)).toEqual([
-      'mcq',
-      'conceptual',
-      'application',
-      'assertion_reason',
-    ]);
+    expect(accepted).toHaveLength(3);
+    expect(accepted.map((q) => q.type)).toEqual(['mcq', 'match', 'true_false']);
+    expect(accepted.every((q) => q.pdfId === 'pdf_sample_1')).toBe(true);
+    expect(accepted[1].rightOptions).toHaveLength(3);
+  });
+
+  it('rejects disabled question types (fill_blank, direct, conceptual, application, assertion_reason)', () => {
+    for (const oldType of ['fill_blank', 'direct', 'conceptual', 'application', 'assertion_reason']) {
+      const res = validateQuestionCandidate(
+        {
+          type: oldType,
+          difficulty: 'medium',
+          question: 'Which organelle performs photosynthesis in plant cells?',
+          options: ['Chloroplasts', 'Mitochondria', 'Vacuoles', 'Golgi bodies'],
+          correctAnswer: 'Chloroplasts',
+          explanation: 'Page 1 states chloroplasts perform photosynthesis.',
+          sourcePage: 1,
+          sourceExcerpt: 'Photosynthesis converts light energy into chemical energy inside chloroplasts.',
+        },
+        SAMPLE_PAGES
+      );
+      expect(res.valid).toBe(false);
+    }
   });
 
   it('rejects ungrounded excerpts, duplicate options, mismatched answers, and near-duplicate stems', () => {
@@ -128,9 +136,10 @@ describe('AI Question Validation Layer', () => {
       },
       // Valid first
       {
-        type: 'direct',
+        type: 'mcq',
         difficulty: 'medium',
-        question: 'Who discovered penicillin in 1928?',
+        question: 'Who discovered penicillin at St. Mary Hospital in 1928?',
+        options: ['Alexander Fleming', 'Louis Pasteur', 'Robert Hooke', 'Marie Curie'],
         correctAnswer: 'Alexander Fleming',
         explanation: 'Discovered by Alexander Fleming in 1928.',
         sourcePage: 2,
@@ -138,9 +147,10 @@ describe('AI Question Validation Layer', () => {
       },
       // Near-duplicate of above
       {
-        type: 'direct',
+        type: 'mcq',
         difficulty: 'medium',
-        question: 'Who discovered penicillin in the year 1928?',
+        question: 'Who discovered penicillin at St. Mary Hospital in the year 1928?',
+        options: ['Alexander Fleming', 'Louis Pasteur', 'Robert Hooke', 'Marie Curie'],
         correctAnswer: 'Alexander Fleming',
         explanation: 'Discovered by Alexander Fleming.',
         sourcePage: 2,
@@ -151,25 +161,10 @@ describe('AI Question Validation Layer', () => {
     const { accepted, rejected } = validateAndDeduplicateQuestions(badCandidates, SAMPLE_PAGES);
     expect(accepted).toHaveLength(1);
     expect(rejected).toHaveLength(4);
-
-    const invalidAssertion = validateQuestionCandidate(
-      {
-        type: 'assertion_reason',
-        difficulty: 'hard',
-        question: 'Evaluate:',
-        options: ['A', 'B', 'C', 'D'],
-        correctAnswer: 'A',
-        explanation: 'Missing assertion/reason.',
-        sourcePage: 1,
-        sourceExcerpt: 'Photosynthesis converts light energy into chemical energy inside chloroplasts.',
-      },
-      SAMPLE_PAGES
-    );
-    expect(invalidAssertion.valid).toBe(false);
   });
 });
 
-describe('Chunking, Grading & Server Endpoint Error Handling', () => {
+describe('Chunking, Grading & Server Endpoint Validation', () => {
   it('splits large multi-page documents without dropping pages', () => {
     const pages = Array.from({ length: 12 }, (_, idx) => ({
       pageNumber: idx + 1,
@@ -181,20 +176,16 @@ describe('Chunking, Grading & Server Endpoint Error Handling', () => {
     expect(totalPagesPreserved).toBe(12);
   });
 
-  it('grades conceptual, application, and assertion_reason questions accurately', () => {
+  it('grades mcq, true_false, and match questions accurately', () => {
     expect(
-      gradeQuestion(
-        { type: 'assertion_reason', correctAnswer: 'Both A and R are true, and R is the correct explanation of A.' },
-        'Both A and R are true, and R is the correct explanation of A.'
-      ).isCorrect
+      gradeQuestion({ type: 'true_false', correctAnswer: 'False' }, 'False').isCorrect
     ).toBe(true);
-
     expect(
-      gradeQuestion({ type: 'application', correctAnswer: 'Penicillin' }, 'Chlorophyll').isCorrect
+      gradeQuestion({ type: 'mcq', correctAnswer: 'Penicillin' }, 'Chlorophyll').isCorrect
     ).toBe(false);
   });
 
-  it('handles missing API key, bad JSON, and missing pages cleanly in Vercel endpoints', async () => {
+  it('enforces allowed types, handles missing API key, bad JSON, and visual extraction errors in Vercel endpoints', async () => {
     const prevKey = process.env.GEMINI_API_KEY;
     delete process.env.GEMINI_API_KEY;
 
@@ -211,6 +202,18 @@ describe('Chunking, Grading & Server Endpoint Error Handling', () => {
       const badJsonRes = await generateQuizHandler(badJsonReq);
       expect(badJsonRes.status).toBe(400);
 
+      const invalidTypeReq = new Request('http://localhost/api/generate-quiz', {
+        method: 'POST',
+        body: JSON.stringify({
+          pages: SAMPLE_PAGES,
+          questionTypes: ['fill_blank', 'assertion_reason'],
+        }),
+      });
+      const invalidTypeRes = await generateQuizHandler(invalidTypeReq);
+      expect(invalidTypeRes.status).toBe(400);
+      const invalidTypeJson = await invalidTypeRes.json();
+      expect(invalidTypeJson.code).toBe('INVALID_TYPES');
+
       const missingPagesReq = new Request('http://localhost/api/generate-quiz', {
         method: 'POST',
         body: JSON.stringify({ pages: [] }),
@@ -220,12 +223,26 @@ describe('Chunking, Grading & Server Endpoint Error Handling', () => {
 
       const noKeyReq = new Request('http://localhost/api/generate-quiz', {
         method: 'POST',
-        body: JSON.stringify({ pages: SAMPLE_PAGES, questionCount: 2 }),
+        body: JSON.stringify({ pages: SAMPLE_PAGES, questionCount: 2, questionTypes: ['mcq'] }),
       });
       const noKeyRes = await generateQuizHandler(noKeyReq);
       expect(noKeyRes.status).toBe(401);
       const noKeyJson = await noKeyRes.json();
       expect(noKeyJson.code).toBe('AUTH_ERROR');
+
+      const badVisualJsonReq = new Request('http://localhost/api/extract-visual', {
+        method: 'POST',
+        body: '{invalid',
+      });
+      const badVisualJsonRes = await extractVisualHandler(badVisualJsonReq);
+      expect(badVisualJsonRes.status).toBe(400);
+
+      const noKeyVisualReq = new Request('http://localhost/api/extract-visual', {
+        method: 'POST',
+        body: JSON.stringify({ pageNumber: 1, imageBase64: 'AAAA' }),
+      });
+      const noKeyVisualRes = await extractVisualHandler(noKeyVisualReq);
+      expect(noKeyVisualRes.status).toBe(401);
     } finally {
       if (prevKey !== undefined) process.env.GEMINI_API_KEY = prevKey;
     }

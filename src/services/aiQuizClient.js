@@ -1,5 +1,7 @@
 import { jaccardSimilarity, normalizeForCompare, tokenizeContent } from '../engine/textAnalysis.js';
 
+export const ALLOWED_AI_TYPES = ['mcq', 'match', 'true_false'];
+
 /**
  * Fetch server-side Gemini availability & configured model (never exposes API key).
  */
@@ -115,14 +117,20 @@ async function postApiWithTimeout(payload, timeoutMs = 55000) {
  */
 export async function generateAiQuizFromPages(pages, options = {}, onProgress = null) {
   const {
+    pdfId = null,
     questionCount = 10,
-    questionTypes = ['mcq', 'fill_blank', 'true_false', 'direct', 'match', 'conceptual'],
+    questionTypes = ALLOWED_AI_TYPES,
     difficulty = 'medium',
     verifyAnswers = true,
     excludeQuestions = [],
     excludeSignatures = [],
     model = undefined,
   } = options;
+
+  const filteredTypes = (questionTypes || []).filter((t) => ALLOWED_AI_TYPES.includes(t));
+  if (filteredTypes.length === 0) {
+    throw new Error('Select at least one supported question type (MCQ, Match the Following, or True/False).');
+  }
 
   const allChunks = buildPageChunks(pages);
   if (allChunks.length === 0) {
@@ -173,8 +181,9 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
     const res = await postApiWithTimeout({
       action: 'generate_chunk',
       pages: chunkPages,
+      pdfId,
       questionCount: targetForChunk,
-      questionTypes,
+      questionTypes: filteredTypes,
       difficulty,
       excludeQuestions: avoidQuestions,
       excludeSignatures: Array.from(seenSignatures),
@@ -184,15 +193,19 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
     activeModel = res.model || activeModel;
 
     for (const q of res.questions || []) {
+      if (!ALLOWED_AI_TYPES.includes(q.type)) continue;
       const sig = q.factSignature || normalizeForCompare(q.question);
       if (seenSignatures.has(sig)) continue;
-      const tokens = tokenizeContent(`${q.question} ${q.assertion || ''}`);
+      const tokens = tokenizeContent(q.question);
       if (seenTokenSets.some((existing) => jaccardSimilarity(existing, tokens) > 0.62)) continue;
 
       seenSignatures.add(sig);
       seenTokenSets.push(tokens);
       avoidQuestions.push(q.question);
-      collected.push(q);
+      collected.push({
+        ...q,
+        pdfId: pdfId || q.pdfId || null,
+      });
     }
   }
 

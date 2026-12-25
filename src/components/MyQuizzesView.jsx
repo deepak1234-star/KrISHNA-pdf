@@ -99,10 +99,8 @@ export default function MyQuizzesView({
                     </span>
                   </div>
                   <p className="mt-1 text-xs text-slate-500">
-                    Source: {quiz.pdfName} • {quiz.questions.length} question(s)
-                    {quiz.config?.engineMode === 'ai'
-                      ? ` • Gemini AI (${quiz.config?.model || 'gemini'})`
-                      : ' • Rule-Based'}
+                    Source: {quiz.pdfName} • {quiz.questions.length} question(s) • Gemini AI (
+                    {quiz.config?.model || 'gemini'})
                   </p>
 
                   <div className="mt-3 flex flex-wrap gap-1.5">

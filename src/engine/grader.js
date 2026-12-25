@@ -153,6 +153,7 @@ export function gradeQuizAttempt(questions, answersMap = {}, timeTakenSeconds = 
       userAnswer: userAnswer ?? null,
       correctAnswer: q.correctAnswer,
       explanation: q.explanation,
+      pdfId: q.pdfId || null,
       sourcePage: q.sourcePage,
       sourceExcerpt: q.sourceExcerpt,
       ...result,

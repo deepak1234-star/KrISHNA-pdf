@@ -20,7 +20,11 @@ function localVercelApiPlugin() {
 
       server.middlewares.use(async (req, res, next) => {
         const urlPath = (req.url || '').split('?')[0];
-        if (urlPath !== '/api/health' && urlPath !== '/api/generate-quiz') {
+        if (
+          urlPath !== '/api/health' &&
+          urlPath !== '/api/generate-quiz' &&
+          urlPath !== '/api/extract-visual'
+        ) {
           next();
           return;
         }
@@ -47,6 +51,8 @@ function localVercelApiPlugin() {
           const mod =
             urlPath === '/api/health'
               ? await import('./api/health.js')
+              : urlPath === '/api/extract-visual'
+              ? await import('./api/extract-visual.js')
               : await import('./api/generate-quiz.js');
 
           const handler = mod[req.method] || mod.GET || mod.POST;

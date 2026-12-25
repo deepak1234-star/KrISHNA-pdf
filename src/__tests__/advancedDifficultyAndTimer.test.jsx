@@ -5,7 +5,6 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { meetsDifficultyStandard, validateAndDeduplicateQuestions } from '../../server/questionValidator.js';
 import App from '../App.jsx';
-import { generateQuizFromPages } from '../engine/questionGenerator.js';
 import { extractKnowledgeBase } from '../engine/textAnalysis.js';
 import { importBackupData, savePdf } from '../services/db.js';
 import {
@@ -39,9 +38,8 @@ The Finance Commission is constituted every 5 years under Article 280 of the Con
   },
 ];
 
-describe('Four Difficulty Levels & Difficulty Validation', () => {
-  it('validates and enforces complexity standards across easy, medium, hard, and very_hard', () => {
-    // Simple 1-step recall must be rejected when very_hard is requested
+describe('Four Difficulty Levels & Difficulty Validation across 3 Types', () => {
+  it('enforces complexity standards across easy, medium, hard, and very_hard for mcq, match, and true_false', () => {
     const trivialRecall = {
       type: 'mcq',
       difficulty: 'very_hard',
@@ -50,26 +48,38 @@ describe('Four Difficulty Levels & Difficulty Validation', () => {
       correctAnswer: '1935',
       explanation: 'Established in 1935.',
       sourcePage: 1,
-      sourceExcerpt: 'The Reserve Bank of India was established in 1935 under the Reserve Bank of India Act of 1934.',
+      sourceExcerpt:
+        'The Reserve Bank of India was established in 1935 under the Reserve Bank of India Act of 1934.',
     };
     expect(meetsDifficultyStandard(trivialRecall, 'easy').ok).toBe(true);
     expect(meetsDifficultyStandard(trivialRecall, 'very_hard').ok).toBe(false);
 
-    // Simple true/false & fill_blank rejected for very_hard
+    // Simple 1-fact true/false rejected at very_hard, whereas nuanced compound statement passes
     expect(
       meetsDifficultyStandard(
-        { type: 'true_false', question: 'RBI was established in 1935.', explanation: 'True.' },
-        'very_hard'
-      ).ok
-    ).toBe(false);
-    expect(
-      meetsDifficultyStandard(
-        { type: 'fill_blank', question: 'RBI was established in ________.', explanation: '1935.' },
+        {
+          type: 'true_false',
+          question: 'RBI was established in 1935.',
+          explanation: 'Directly stated.',
+        },
         'very_hard'
       ).ok
     ).toBe(false);
 
-    // Genuine UPSC-style multi-statement MCQ passes very_hard validation
+    const analyticalTrueFalse = {
+      type: 'true_false',
+      difficulty: 'very_hard',
+      question:
+        'While a Money Bill requires the prior recommendation of the President before introduction in the Lok Sabha, the Rajya Sabha retains full power to amend it provided it acts within 14 days.',
+      correctAnswer: 'False',
+      explanation:
+        'The first clause is correct, whereas the second clause is false because Page 2 states the Rajya Sabha cannot amend or reject a Money Bill.',
+      sourcePage: 2,
+      sourceExcerpt:
+        'A Money Bill can only be introduced in the Lok Sabha with the prior recommendation of the President. The Rajya Sabha cannot amend or reject a Money Bill and must return it within 14 days.',
+    };
+    expect(meetsDifficultyStandard(analyticalTrueFalse, 'very_hard').ok).toBe(true);
+
     const multiStatementMcq = {
       type: 'mcq',
       difficulty: 'very_hard',
@@ -83,34 +93,34 @@ describe('Four Difficulty Levels & Difficulty Validation', () => {
       sourceExcerpt:
         'A Money Bill can only be introduced in the Lok Sabha with the prior recommendation of the President. The Rajya Sabha cannot amend or reject a Money Bill and must return it within 14 days.',
     };
-    expect(meetsDifficultyStandard(multiStatementMcq, 'very_hard').ok).toBe(true);
+
+    const analyticalMatch = {
+      type: 'match',
+      difficulty: 'very_hard',
+      question: 'Match each constitutional or economic instrument with its precise regulatory attribute:',
+      pairs: [
+        { left: 'Money Bill', right: 'Introduced only in Lok Sabha with Presidential recommendation' },
+        { left: 'Finance Commission', right: 'Constituted every 5 years under Article 280' },
+        { left: 'Repo Rate', right: 'Central bank short-term lending rate against government securities' },
+        { left: 'Stagflation', right: 'Slow growth with high unemployment and rising inflation' },
+      ],
+      explanation: 'Synthesizes distinct economic and constitutional mechanisms across Pages 1 and 2.',
+      sourcePage: 1,
+      sourceExcerpt:
+        'Repo rate is the interest rate at which the central bank lends short-term funds to commercial banks against government securities.',
+    };
 
     const { accepted, rejected } = validateAndDeduplicateQuestions(
-      [trivialRecall, multiStatementMcq],
+      [trivialRecall, multiStatementMcq, analyticalTrueFalse, analyticalMatch],
       RICH_PAGES,
       [],
-      'very_hard'
+      'very_hard',
+      'pdf_adv'
     );
-    expect(accepted).toHaveLength(1);
-    expect(accepted[0].difficulty).toBe('very_hard');
+    expect(accepted).toHaveLength(3);
+    expect(accepted.map((q) => q.type)).toEqual(['mcq', 'true_false', 'match']);
+    expect(accepted.every((q) => q.difficulty === 'very_hard')).toBe(true);
     expect(rejected).toHaveLength(1);
-  });
-
-  it('generates rule-based quizzes across all 4 levels including very_hard multi-statement questions', () => {
-    for (const diff of ['easy', 'medium', 'hard', 'very_hard']) {
-      const out = generateQuizFromPages(RICH_PAGES, {
-        questionCount: 6,
-        questionTypes: ['mcq', 'fill_blank', 'true_false', 'direct', 'match'],
-        difficulty: diff,
-        seed: 2026,
-      });
-      expect(out.questions.length).toBeGreaterThanOrEqual(1);
-      if (diff === 'very_hard') {
-        expect(
-          out.questions.every((q) => q.difficulty === 'very_hard' || q.difficulty === 'hard')
-        ).toBe(true);
-      }
-    }
   });
 });
 
@@ -138,6 +148,8 @@ describe('User-Controlled Question Count, Time Limit, Deadline Persistence & Aut
       wordCount: 200,
       charCount: 1400,
       stats: kb.stats,
+      processedPagesCount: 2,
+      failedPagesCount: 0,
     });
   });
 
@@ -147,82 +159,145 @@ describe('User-Controlled Question Count, Time Limit, Deadline Persistence & Aut
     vi.useRealTimers();
   });
 
-  it('accepts uncapped manual question count (>50) and custom exam duration, and displays pre-start summary', async () => {
+  it('accepts uncapped manual question count (>50), custom exam duration, and displays pre-start summary without filler', async () => {
     const user = userEvent.setup();
-    render(<App />);
+    const origFetch = globalThis.fetch;
 
-    await waitFor(() => {
-      expect(screen.getByText('Polity_Economics.pdf')).toBeInTheDocument();
-    });
+    const veryHardSample = [
+      {
+        id: 'vh_1',
+        pdfId: 'pdf_adv',
+        type: 'mcq',
+        difficulty: 'very_hard',
+        question:
+          'Consider the following statements regarding the RBI and Repo Rate:\n1. An increase in the repo rate lowers borrowing costs for commercial banks.\n2. Repo rate lending occurs against government securities.\nWhich of the statements given above is/are correct?',
+        options: ['1 only', '2 only', 'Both 1 and 2', 'Neither 1 nor 2'],
+        correctAnswer: '2 only',
+        explanation: 'An increase in repo rate raises borrowing costs; statement 2 is accurate per Page 1.',
+        sourcePage: 1,
+        sourceExcerpt:
+          'Repo rate is the interest rate at which the central bank lends short-term funds to commercial banks against government securities.',
+        factSignature: 'vh:1',
+      },
+    ];
 
-    await user.click(screen.getByRole('button', { name: /Quiz Generator/i }));
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes('/api/health')) {
+        return new Response(
+          JSON.stringify({ ok: true, aiConfigured: true, model: 'gemini-3.5-flash' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (String(url).includes('/api/generate-quiz')) {
+        const body = JSON.parse(init.body);
+        if (body.action === 'verify') {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              verified: body.questions.map((q) => ({ ...q, verifiedByAI: true })),
+              discardedCount: 0,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            model: 'gemini-3.5-flash',
+            questions: veryHardSample,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return origFetch(url, init);
+    };
 
-    // Enter 75 questions (> old 50 cap) and verify feasibility notice + uncapped behavior
-    const countInput = screen.getByLabelText(/Number of Questions/i);
-    await user.clear(countInput);
-    await user.type(countInput, '75');
-    expect(screen.getByText(/Feasibility notice:/i)).toBeInTheDocument();
+    try {
+      render(<App />);
 
-    // Enter 90 minutes exam duration
-    const timeInput = screen.getByLabelText(/Time Limit \(Minutes\)/i);
-    await user.clear(timeInput);
-    await user.type(timeInput, '90');
+      await waitFor(() => {
+        expect(screen.getByText('Polity_Economics.pdf')).toBeInTheDocument();
+      });
 
-    // Select Very Hard difficulty
-    await user.click(screen.getByRole('button', { name: 'Very Hard' }));
+      await user.click(screen.getByRole('button', { name: /Quiz Generator/i }));
 
-    // Invalid count check (0 rejected)
-    await user.clear(countInput);
-    await user.type(countInput, '0');
-    await user.click(screen.getByRole('button', { name: /^Generate Quiz$/i }));
-    expect(
-      screen.getByText(/Question count must be a positive whole number/i)
-    ).toBeInTheDocument();
+      const countInput = screen.getByLabelText(/Number of Questions/i);
+      await user.clear(countInput);
+      await user.type(countInput, '75');
+      expect(screen.getByText(/Feasibility notice:/i)).toBeInTheDocument();
 
-    // Valid high count (75) generates up to feasible high-quality count without filler
-    await user.clear(countInput);
-    await user.type(countInput, '75');
-    await user.click(screen.getByRole('button', { name: /^Generate Quiz$/i }));
+      const timeInput = screen.getByLabelText(/Time Limit \(Minutes\)/i);
+      await user.clear(timeInput);
+      await user.type(timeInput, '90');
 
-    await waitFor(() => {
-      expect(screen.getByText(/Requested vs\. Generated/i)).toBeInTheDocument();
-    });
-    expect(screen.getByText(/90 minute\(s\)/i)).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'Very Hard' }));
 
-    // Countdown only starts AFTER clicking Start Exam Quiz
-    expect(loadActiveSession()).toBeNull();
-    await user.click(screen.getByRole('button', { name: /Start Exam Quiz/i }));
-    const active = loadActiveSession();
-    expect(active).not.toBeNull();
-    expect(active.timeLimitMinutes).toBe(90);
-    expect(active.deadlineMs).toBeGreaterThan(Date.now());
+      // Invalid count check (0 rejected)
+      await user.clear(countInput);
+      await user.type(countInput, '0');
+      await user.click(screen.getByRole('button', { name: /^Generate Quiz$/i }));
+      expect(screen.getByText(/Question count must be a positive whole number/i)).toBeInTheDocument();
+
+      // Valid high count (75) returns high-quality generated count (1) without filler
+      await user.clear(countInput);
+      await user.type(countInput, '75');
+      await user.click(screen.getByRole('button', { name: /^Generate Quiz$/i }));
+
+      await waitFor(() => {
+        expect(screen.getByText(/Requested vs\. Generated/i)).toBeInTheDocument();
+      });
+      expect(screen.getByText(/90 minute\(s\)/i)).toBeInTheDocument();
+
+      expect(loadActiveSession()).toBeNull();
+      await user.click(screen.getByRole('button', { name: /Start Exam Quiz/i }));
+      const active = loadActiveSession();
+      expect(active).not.toBeNull();
+      expect(active.timeLimitMinutes).toBe(90);
+      expect(active.deadlineMs).toBeGreaterThan(Date.now());
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 
   it('prevents timer reset across browser refresh and auto-submits when deadline expires', async () => {
-    const out = generateQuizFromPages(RICH_PAGES, {
-      questionCount: 2,
-      questionTypes: ['mcq'],
-      difficulty: 'medium',
-      seed: 11,
-    });
-
     const quiz = {
       id: 'quiz_timed',
       title: 'Timed Polity Exam',
       pdfId: 'pdf_adv',
       pdfName: 'Polity_Economics.pdf',
       config: { difficulty: 'medium', timeLimitMinutes: 10 },
-      questions: out.questions,
+      questions: [
+        {
+          id: 't_q1',
+          number: 1,
+          pdfId: 'pdf_adv',
+          type: 'mcq',
+          question: 'When was the Reserve Bank of India established?',
+          options: ['1934', '1935', '1949', '1950'],
+          correctAnswer: '1935',
+          explanation: 'RBI was established in 1935.',
+          sourcePage: 1,
+        },
+        {
+          id: 't_q2',
+          number: 2,
+          pdfId: 'pdf_adv',
+          type: 'true_false',
+          question: 'The Finance Commission is constituted every 5 years under Article 280.',
+          options: ['True', 'False'],
+          correctAnswer: 'True',
+          explanation: 'Supported by Page 2.',
+          sourcePage: 2,
+        },
+      ],
     };
 
-    // Simulate an exam started 4 minutes ago (only 6 minutes remaining out of 10)
     const now = Date.now();
     const session = createActiveSession({ quiz, mode: 'exam', timeLimitMinutes: 10 });
     session.startedAtMs = now - 4 * 60 * 1000;
     session.deadlineMs = now + 6 * 60 * 1000;
     saveActiveSession(session);
 
-    // First mount (simulating browser refresh) must preserve ~06:00 remaining, NOT reset to 10:00
     const { unmount } = render(<App />);
     await waitFor(() => {
       expect(screen.getByTestId('quiz-timer')).toBeInTheDocument();
@@ -230,7 +305,6 @@ describe('User-Controlled Question Count, Time Limit, Deadline Persistence & Aut
     const timerText = screen.getByTestId('quiz-timer').textContent;
     expect(timerText).toMatch(/^0[56]:\d{2}$/);
 
-    // Simulate refresh after deadline has already expired
     unmount();
     const expiredSession = loadActiveSession();
     expiredSession.deadlineMs = Date.now() - 2000;

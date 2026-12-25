@@ -1,29 +1,20 @@
 import { jaccardSimilarity, normalizeForCompare, tokenizeContent } from '../src/engine/textAnalysis.js';
 
-export const ALL_AI_QUESTION_TYPES = [
-  'mcq',
-  'fill_blank',
-  'true_false',
-  'direct',
-  'match',
-  'conceptual',
-  'application',
-  'assertion_reason',
-];
-
+export const ALLOWED_QUESTION_TYPES = ['mcq', 'match', 'true_false'];
 export const DIFFICULTY_LEVELS = ['easy', 'medium', 'hard', 'very_hard'];
 
-const OPTION_BASED_TYPES = new Set(['mcq', 'conceptual', 'application', 'assertion_reason']);
-
 function cleanStr(val) {
-  return typeof val === 'string' ? val.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim() : '';
+  return typeof val === 'string'
+    ? val.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim()
+    : '';
 }
 
 function formatMultiStatementQuestion(text) {
-  if (!/consider the following statements/i.test(text)) return text;
+  if (!/consider the following statements|assertion\s*\(a\)/i.test(text)) return text;
   return text
     .replace(/\s+(?=[1-4]\.\s)/g, '\n')
-    .replace(/\s+(?=Which of the statements)/i, '\n\n')
+    .replace(/\s+(?=Reason\s*\(R\):)/i, '\n')
+    .replace(/\s+(?=Which of the statements|Select the correct)/i, '\n\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
@@ -69,79 +60,66 @@ export function isExcerptGrounded(sourceExcerpt, sourcePage, pages = []) {
 }
 
 /**
- * Deterministic difficulty validator: rejects questions whose actual reasoning complexity
- * clearly falls below the requested targetDifficulty.
+ * Deterministic difficulty validator across the 3 supported question types
+ * (mcq, match, true_false) at all 4 difficulty levels.
  */
 export function meetsDifficultyStandard(question, targetDifficulty) {
   if (!targetDifficulty || targetDifficulty === 'easy' || targetDifficulty === 'medium') {
     return { ok: true };
   }
 
-  const text = `${question.question || ''} ${question.assertion || ''} ${question.reason || ''}`.trim();
-  const hasMultiStatement =
-    /(?:statement|consider the following|\b1\.\s|\bI\.\s|\(i\))/i.test(text) ||
-    (text.match(/\n/g) || []).length >= 2;
-  const hasAnalyticalCue =
-    /\b(why|how|infer|inference|implication|exception|not correct|incorrect|neither|both|compare|contrast|distinguish|evaluate|scenario|suppose|if\b|whereas|consequently|because|relationship|pairs|correctly matched)\b/i.test(
-      text
-    );
+  const text = (question.question || '').trim();
   const wordCount = text.split(/\s+/).filter(Boolean).length;
 
+  const hasMultiStatement =
+    /(?:consider the following statements|assertion\s*\(a\)|\b1\.\s|\bI\.\s|\(i\))/i.test(text) ||
+    (text.match(/\n/g) || []).length >= 2;
+
+  const hasAnalyticalCue =
+    /\b(why|how|infer|inference|implication|exception|not correct|incorrect|neither|both|only|compare|contrast|distinguish|evaluate|scenario|suppose|if\b|whereas|consequently|because|unless|despite|except|relationship|pairs|correctly matched|direct result)\b/i.test(
+      text
+    );
+
   if (targetDifficulty === 'hard') {
-    if (question.type === 'true_false' && wordCount < 14 && !hasAnalyticalCue) {
-      return { ok: false, reason: 'Question is too basic for Hard difficulty.' };
+    if (question.type === 'true_false' && wordCount < 11 && !hasAnalyticalCue) {
+      return { ok: false, reason: 'True/False statement is too basic for Hard difficulty.' };
     }
-    if (
-      (question.type === 'mcq' || question.type === 'direct') &&
-      wordCount < 11 &&
-      !hasAnalyticalCue &&
-      !hasMultiStatement
-    ) {
-      return { ok: false, reason: 'Simple recall stem does not meet Hard complexity.' };
+    if (question.type === 'mcq' && wordCount < 10 && !hasAnalyticalCue && !hasMultiStatement) {
+      return { ok: false, reason: 'Simple recall MCQ does not meet Hard complexity.' };
+    }
+    if ((question.explanation || '').length < 20) {
+      return { ok: false, reason: 'Hard questions require a clear analytical explanation.' };
     }
     return { ok: true };
   }
 
   if (targetDifficulty === 'very_hard') {
-    // Reject simple surface recall formats in Very Hard mode
-    if (question.type === 'fill_blank' || question.type === 'true_false') {
-      return {
-        ok: false,
-        reason: `Type "${question.type}" is too simple for Very Hard competitive exam standard.`,
-      };
-    }
-
-    if (question.type === 'direct' && wordCount < 16 && !hasAnalyticalCue) {
-      return {
-        ok: false,
-        reason: 'Direct recall question lacks multi-step analytical depth for Very Hard.',
-      };
-    }
-
-    const isComplexType =
-      question.type === 'assertion_reason' ||
-      question.type === 'application' ||
-      question.type === 'conceptual' ||
-      question.type === 'match';
-
-    if (question.type === 'mcq' && !hasMultiStatement && !hasAnalyticalCue && wordCount < 18) {
-      return {
-        ok: false,
-        reason: 'MCQ lacks multi-statement, inference, or analytical complexity required for Very Hard.',
-      };
-    }
-
-    if (!isComplexType && wordCount < 15 && !hasMultiStatement && !hasAnalyticalCue) {
-      return {
-        ok: false,
-        reason: 'Insufficient reasoning complexity for Very Hard.',
-      };
+    if (question.type === 'mcq') {
+      if (!hasMultiStatement && !hasAnalyticalCue && wordCount < 16) {
+        return {
+          ok: false,
+          reason:
+            'MCQ lacks multi-statement, assertion-reason, inference, or analytical complexity required for Very Hard.',
+        };
+      }
+    } else if (question.type === 'true_false') {
+      if (wordCount < 11 && !hasAnalyticalCue) {
+        return {
+          ok: false,
+          reason:
+            'True/False statement is too simplistic for Very Hard competitive exam standard.',
+        };
+      }
+    } else if (question.type === 'match') {
+      if (!Array.isArray(question.pairs) || question.pairs.length < 3) {
+        return { ok: false, reason: 'Very Hard Match requires at least 3 conceptual pairs.' };
+      }
     }
 
     if ((question.explanation || '').length < 35) {
       return {
         ok: false,
-        reason: 'Very Hard requires a detailed reasoning explanation.',
+        reason: 'Very Hard requires a clear explanation justifying the correct answer.',
       };
     }
   }
@@ -151,18 +129,22 @@ export function meetsDifficultyStandard(question, targetDifficulty) {
 
 /**
  * Validate and normalize a single candidate question produced by Gemini.
+ * Strictly supports only: mcq, match, true_false.
  */
-export function validateQuestionCandidate(raw, pages = [], targetDifficulty = null) {
+export function validateQuestionCandidate(raw, pages = [], targetDifficulty = null, pdfId = null) {
   if (!raw || typeof raw !== 'object') {
     return { valid: false, reason: 'Candidate is not an object.' };
   }
 
   const type = cleanStr(raw.type).toLowerCase();
-  if (!ALL_AI_QUESTION_TYPES.includes(type)) {
-    return { valid: false, reason: `Unsupported question type: ${type}` };
+  if (!ALLOWED_QUESTION_TYPES.includes(type)) {
+    return {
+      valid: false,
+      reason: `Unsupported question type "${type}". Only mcq, match, and true_false are allowed.`,
+    };
   }
 
-  let questionText = formatMultiStatementQuestion(cleanStr(raw.question));
+  const questionText = formatMultiStatementQuestion(cleanStr(raw.question));
   const explanation = cleanStr(raw.explanation);
   const sourceExcerpt = cleanStr(raw.sourceExcerpt);
   const rawDiff = cleanStr(raw.difficulty).toLowerCase().replace(/\s+/g, '_');
@@ -195,12 +177,13 @@ export function validateQuestionCandidate(raw, pages = [], targetDifficulty = nu
     difficulty: targetDifficulty || difficulty,
     question: questionText,
     explanation,
+    pdfId: pdfId || raw.pdfId || null,
     sourcePage,
     sourceExcerpt,
     generatedBy: 'gemini',
   };
 
-  if (OPTION_BASED_TYPES.has(type)) {
+  if (type === 'mcq') {
     const rawOptions = Array.isArray(raw.options) ? raw.options.map(cleanStr).filter(Boolean) : [];
     const uniqueOpts = [];
     const seenOpts = new Set();
@@ -212,24 +195,8 @@ export function validateQuestionCandidate(raw, pages = [], targetDifficulty = nu
       }
     }
 
-    if (
-      uniqueOpts.length === 0 &&
-      (type === 'conceptual' || type === 'application') &&
-      targetDifficulty !== 'very_hard'
-    ) {
-      const ans = cleanStr(raw.correctAnswer);
-      if (!ans || ans.length < 2) {
-        return { valid: false, reason: `${type} question missing options and correctAnswer.` };
-      }
-      base.correctAnswer = ans;
-      const diffCheck = meetsDifficultyStandard(base, targetDifficulty);
-      if (!diffCheck.ok) return { valid: false, reason: diffCheck.reason };
-      base.factSignature = `ai:${type}:${normalizeForCompare(questionText)}`;
-      return { valid: true, question: base };
-    }
-
     if (uniqueOpts.length !== 4) {
-      return { valid: false, reason: `Expected 4 unique options, got ${uniqueOpts.length}.` };
+      return { valid: false, reason: `Expected 4 unique MCQ options, got ${uniqueOpts.length}.` };
     }
 
     const rawAnswer = cleanStr(raw.correctAnswer);
@@ -240,17 +207,7 @@ export function validateQuestionCandidate(raw, pages = [], targetDifficulty = nu
     }
 
     if (!matchedOption) {
-      return { valid: false, reason: 'correctAnswer does not match any of the 4 options.' };
-    }
-
-    if (type === 'assertion_reason') {
-      const assertion = cleanStr(raw.assertion);
-      const reason = cleanStr(raw.reason);
-      if (!assertion || !reason) {
-        return { valid: false, reason: 'Assertion/Reason question missing assertion or reason.' };
-      }
-      base.assertion = assertion;
-      base.reason = reason;
+      return { valid: false, reason: 'correctAnswer does not match any of the 4 MCQ options.' };
     }
 
     base.options = uniqueOpts;
@@ -259,7 +216,7 @@ export function validateQuestionCandidate(raw, pages = [], targetDifficulty = nu
     const diffCheck = meetsDifficultyStandard(base, targetDifficulty);
     if (!diffCheck.ok) return { valid: false, reason: diffCheck.reason };
 
-    base.factSignature = `ai:${type}:${normalizeForCompare(questionText)}`;
+    base.factSignature = `ai:mcq:${normalizeForCompare(questionText)}`;
     return { valid: true, question: base };
   }
 
@@ -270,42 +227,11 @@ export function validateQuestionCandidate(raw, pages = [], targetDifficulty = nu
     }
     base.options = ['True', 'False'];
     base.correctAnswer = ans === 'true' ? 'True' : 'False';
+
     const diffCheck = meetsDifficultyStandard(base, targetDifficulty);
     if (!diffCheck.ok) return { valid: false, reason: diffCheck.reason };
+
     base.factSignature = `ai:tf:${normalizeForCompare(questionText)}`;
-    return { valid: true, question: base };
-  }
-
-  if (type === 'fill_blank') {
-    questionText = questionText.replace(/_{3,}/g, '________');
-    if (!questionText.includes('________')) {
-      return { valid: false, reason: 'Fill-in-the-blank question missing blank placeholder ________.' };
-    }
-    const ans = cleanStr(raw.correctAnswer);
-    if (!ans || ans.length > 90) {
-      return { valid: false, reason: 'Fill-in-the-blank correctAnswer invalid.' };
-    }
-    base.question = questionText;
-    base.correctAnswer = ans;
-    base.acceptedAnswers =
-      Array.isArray(raw.acceptedAnswers) && raw.acceptedAnswers.length > 0
-        ? Array.from(new Set([ans, ...raw.acceptedAnswers.map(cleanStr).filter(Boolean)]))
-        : [ans];
-    const diffCheck = meetsDifficultyStandard(base, targetDifficulty);
-    if (!diffCheck.ok) return { valid: false, reason: diffCheck.reason };
-    base.factSignature = `ai:fb:${normalizeForCompare(questionText)}:${normalizeForCompare(ans)}`;
-    return { valid: true, question: base };
-  }
-
-  if (type === 'direct') {
-    const ans = cleanStr(raw.correctAnswer);
-    if (!ans || ans.length < 1) {
-      return { valid: false, reason: 'Direct factual question missing correctAnswer.' };
-    }
-    base.correctAnswer = ans;
-    const diffCheck = meetsDifficultyStandard(base, targetDifficulty);
-    if (!diffCheck.ok) return { valid: false, reason: diffCheck.reason };
-    base.factSignature = `ai:direct:${normalizeForCompare(questionText)}`;
     return { valid: true, question: base };
   }
 
@@ -333,7 +259,10 @@ export function validateQuestionCandidate(raw, pages = [], targetDifficulty = nu
     }
 
     if (cleanPairs.length < 3 || cleanPairs.length > 5) {
-      return { valid: false, reason: `Match question requires 3-5 unique pairs, got ${cleanPairs.length}.` };
+      return {
+        valid: false,
+        reason: `Match question requires 3-5 unique pairs, got ${cleanPairs.length}.`,
+      };
     }
 
     let rightOptions = shuffleDeterministic(cleanPairs.map((p) => p.right));
@@ -347,8 +276,10 @@ export function validateQuestionCandidate(raw, pages = [], targetDifficulty = nu
       acc[p.left] = p.right;
       return acc;
     }, {});
+
     const diffCheck = meetsDifficultyStandard(base, targetDifficulty);
     if (!diffCheck.ok) return { valid: false, reason: diffCheck.reason };
+
     base.factSignature = `ai:match:${cleanPairs.map((p) => normalizeForCompare(p.left)).sort().join('|')}`;
     return { valid: true, question: base };
   }
@@ -363,7 +294,8 @@ export function validateAndDeduplicateQuestions(
   rawQuestions,
   pages = [],
   excludeSignatures = [],
-  targetDifficulty = null
+  targetDifficulty = null,
+  pdfId = null
 ) {
   const rejected = [];
   const accepted = [];
@@ -371,7 +303,7 @@ export function validateAndDeduplicateQuestions(
   const seenTokenSets = [];
 
   for (const raw of rawQuestions || []) {
-    const check = validateQuestionCandidate(raw, pages, targetDifficulty);
+    const check = validateQuestionCandidate(raw, pages, targetDifficulty, pdfId);
     if (!check.valid) {
       rejected.push({ reason: check.reason, question: raw?.question || '' });
       continue;
@@ -383,7 +315,7 @@ export function validateAndDeduplicateQuestions(
       continue;
     }
 
-    const qTokens = tokenizeContent(`${q.question} ${q.assertion || ''}`);
+    const qTokens = tokenizeContent(q.question);
     const isNearDuplicate = seenTokenSets.some(
       (existing) => jaccardSimilarity(existing, qTokens) > 0.62
     );

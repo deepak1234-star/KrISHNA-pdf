@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import { gradeQuestion, gradeQuizAttempt } from '../engine/grader.js';
-import { generateQuizFromPages } from '../engine/questionGenerator.js';
 import { extractKnowledgeBase, isQualitySentence, splitIntoSentences } from '../engine/textAnalysis.js';
 
 const BIOLOGY_PAGES = [
@@ -64,153 +63,58 @@ describe('Text Analysis & Quality Filtering', () => {
   });
 });
 
-describe('Rule-Based Question Generation Engine', () => {
-  it('generates all 5 question types with valid structure and source citations', () => {
-    const result = generateQuizFromPages(BIOLOGY_PAGES, {
-      questionCount: 20,
-      questionTypes: ['mcq', 'fill_blank', 'true_false', 'direct', 'match'],
-      difficulty: 'medium',
-      pdfName: 'Biology_Notes.pdf',
-      seed: 42,
-    });
-
-    expect(result.questions.length).toBeGreaterThanOrEqual(8);
-
-    const typesFound = new Set(result.questions.map((q) => q.type));
-    expect(typesFound.has('mcq')).toBe(true);
-    expect(typesFound.has('fill_blank')).toBe(true);
-    expect(typesFound.has('true_false')).toBe(true);
-    expect(typesFound.has('direct')).toBe(true);
-    expect(typesFound.has('match')).toBe(true);
-
-    for (const q of result.questions) {
-      expect(q.question).toBeTruthy();
-      expect(q.explanation).toBeTruthy();
-      expect(q.sourcePage).toBeGreaterThanOrEqual(1);
-      expect(q.sourceExcerpt).toBeTruthy();
-
-      if (q.type === 'mcq') {
-        expect(q.options).toHaveLength(4);
-        // No duplicate options
-        const normalizedOpts = new Set(q.options.map((o) => o.toLowerCase().trim()));
-        expect(normalizedOpts.size).toBe(4);
-        expect(q.options).toContain(q.correctAnswer);
-      }
-
-      if (q.type === 'fill_blank') {
-        expect(q.question).toContain('________');
-        expect(q.correctAnswer.length).toBeGreaterThanOrEqual(2);
-      }
-
-      if (q.type === 'true_false') {
-        expect(['True', 'False']).toContain(q.correctAnswer);
-        expect(q.options).toEqual(['True', 'False']);
-      }
-
-      if (q.type === 'match') {
-        expect(q.pairs.length).toBeGreaterThanOrEqual(3);
-        expect(q.rightOptions.length).toBe(q.pairs.length);
-      }
-    }
-  });
-
-  it('prevents duplicate and near-identical questions in a single quiz', () => {
-    const result = generateQuizFromPages(BIOLOGY_PAGES, {
-      questionCount: 15,
-      questionTypes: ['mcq', 'direct', 'true_false'],
-      seed: 101,
-    });
-
-    const signatures = result.questions.map((q) => q.factSignature);
-    expect(new Set(signatures).size).toBe(signatures.length);
-
-    const stems = result.questions.map((q) => q.question.toLowerCase());
-    expect(new Set(stems).size).toBe(stems.length);
-  });
-
-  it('generates fewer questions rather than junk when PDF content is minimal', () => {
-    const tinyPages = [
-      {
-        pageNumber: 1,
-        text: 'Photosynthesis is the process by which plants convert sunlight into glucose. Robert Hooke discovered cells in 1665.',
-      },
-    ];
-    const result = generateQuizFromPages(tinyPages, {
-      questionCount: 20,
-      questionTypes: ['mcq', 'fill_blank', 'true_false'],
-      seed: 7,
-    });
-
-    expect(result.questions.length).toBeLessThan(20);
-    expect(result.warnings.length).toBeGreaterThan(0);
-  });
-
-  it('generates fresh question sets when excluding prior signatures', () => {
-    const first = generateQuizFromPages(BIOLOGY_PAGES, {
-      questionCount: 5,
-      questionTypes: ['mcq', 'fill_blank', 'true_false', 'direct'],
-      seed: 1,
-    });
-    const used = first.questions.map((q) => q.factSignature);
-
-    const second = generateQuizFromPages(BIOLOGY_PAGES, {
-      questionCount: 5,
-      questionTypes: ['mcq', 'fill_blank', 'true_false', 'direct'],
-      seed: 2,
-      excludeSignatures: used,
-    });
-
-    expect(second.questions.length).toBeGreaterThan(0);
-    for (const q of second.questions) {
-      expect(used).not.toContain(q.factSignature);
-    }
-  });
-});
-
 describe('Grader & Answer Checking', () => {
-  it('grades all 5 question types accurately including fuzzy fill-in-blank and direct answers', () => {
+  it('grades active question types (mcq, true_false, match) and preserves pdfId traceability', () => {
     const questions = [
       {
         id: 'q1',
         number: 1,
+        pdfId: 'pdf_bio_1',
         type: 'mcq',
-        question: 'Who discovered penicillin?',
+        question: 'Who discovered penicillin at St. Mary Hospital in 1928?',
         options: ['Alexander Fleming', 'Louis Pasteur', 'Marie Curie', 'Robert Hooke'],
         correctAnswer: 'Alexander Fleming',
+        sourcePage: 2,
       },
       {
         id: 'q2',
         number: 2,
-        type: 'fill_blank',
-        question: 'The human body consists of ________ in an adult skeleton.',
-        correctAnswer: '206 bones',
-        acceptedAnswers: ['206 bones'],
+        pdfId: 'pdf_bio_1',
+        type: 'true_false',
+        question: 'Nitrogen accounts for 78% of the Earth atmosphere by volume.',
+        options: ['True', 'False'],
+        correctAnswer: 'True',
+        sourcePage: 2,
       },
       {
         id: 'q3',
         number: 3,
-        type: 'true_false',
-        question: 'Nitrogen accounts for 78% of the Earth atmosphere.',
-        correctAnswer: 'True',
+        pdfId: 'pdf_bio_1',
+        type: 'match',
+        question: 'Match the scientists with their discoveries or breakthroughs:',
+        pairs: [
+          { left: 'Fleming', right: 'Penicillin' },
+          { left: 'Curie', right: 'Polonium and radium' },
+          { left: 'Pasteur', right: 'Pasteurization' },
+        ],
+        correctAnswer: {
+          Fleming: 'Penicillin',
+          Curie: 'Polonium and radium',
+          Pasteur: 'Pasteurization',
+        },
+        sourcePage: 2,
       },
       {
         id: 'q4',
         number: 4,
-        type: 'direct',
-        question: 'What is osmosis?',
-        correctAnswer: 'the net movement of water molecules across a semipermeable membrane',
-      },
-      {
-        id: 'q5',
-        number: 5,
-        type: 'match',
-        question: 'Match scientists:',
-        pairs: [
-          { left: 'Fleming', right: 'Penicillin' },
-          { left: 'Curie', right: 'Radium' },
-          { left: 'Pasteur', right: 'Pasteurization' },
-        ],
-        correctAnswer: { Fleming: 'Penicillin', Curie: 'Radium', Pasteur: 'Pasteurization' },
+        pdfId: 'pdf_bio_1',
+        type: 'mcq',
+        difficulty: 'very_hard',
+        question:
+          'Consider the following statements:\n1. Mitochondria synthesize ATP.\n2. Ribosomes synthesize proteins.\nWhich of the above is/are correct?',
+        options: ['1 only', '2 only', 'Both 1 and 2', 'Neither 1 nor 2'],
+        correctAnswer: 'Both 1 and 2',
+        sourcePage: 1,
       },
     ];
 
@@ -218,27 +122,54 @@ describe('Grader & Answer Checking', () => {
       questions,
       {
         q1: 'Alexander Fleming',
-        q2: '206 bones',
-        q3: 'False',
-        q4: 'net movement of water molecules through semipermeable membrane',
-        q5: { Fleming: 'Penicillin', Curie: 'Radium', Pasteur: 'Pasteurization' },
+        q2: 'False',
+        q3: {
+          Fleming: 'Penicillin',
+          Curie: 'Polonium and radium',
+          Pasteur: 'Pasteurization',
+        },
+        q4: 'Both 1 and 2',
       },
       95
     );
 
-    expect(attempt.total).toBe(5);
-    expect(attempt.correct).toBe(4);
+    expect(attempt.total).toBe(4);
+    expect(attempt.correct).toBe(3);
     expect(attempt.incorrect).toBe(1);
     expect(attempt.unattempted).toBe(0);
-    expect(attempt.accuracy).toBe(80);
+    expect(attempt.accuracy).toBe(75);
     expect(attempt.timeTakenSeconds).toBe(95);
+    expect(attempt.questionResults[0].pdfId).toBe('pdf_bio_1');
 
-    const partialMatch = gradeQuestion(questions[4], {
+    const partialMatch = gradeQuestion(questions[2], {
       Fleming: 'Penicillin',
       Curie: 'Pasteurization',
-      Pasteur: 'Radium',
+      Pasteur: 'Polonium and radium',
     });
     expect(partialMatch.isCorrect).toBe(false);
     expect(partialMatch.correctPairs).toBe(1);
+  });
+
+  it('retains backward-compatible grading for legacy historical attempts', () => {
+    expect(
+      gradeQuestion(
+        {
+          type: 'fill_blank',
+          correctAnswer: '206 bones',
+          acceptedAnswers: ['206 bones'],
+        },
+        '206 bones'
+      ).isCorrect
+    ).toBe(true);
+
+    expect(
+      gradeQuestion(
+        {
+          type: 'direct',
+          correctAnswer: 'the net movement of water molecules across a semipermeable membrane',
+        },
+        'net movement of water molecules through semipermeable membrane'
+      ).isCorrect
+    ).toBe(true);
   });
 });

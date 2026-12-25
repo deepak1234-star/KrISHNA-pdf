@@ -1,12 +1,15 @@
+export const ACTIVE_QUESTION_TYPES = ['mcq', 'match', 'true_false'];
+
 export const QUESTION_TYPE_LABELS = {
-  mcq: 'Multiple Choice',
-  fill_blank: 'Fill in the Blank',
-  true_false: 'True / False',
-  direct: 'Direct Factual',
+  mcq: 'Multiple Choice (MCQ)',
   match: 'Match the Following',
-  conceptual: 'Conceptual',
-  application: 'Application-Based',
-  assertion_reason: 'Assertion & Reason',
+  true_false: 'True / False',
+  // Legacy labels retained solely for rendering historical saved IndexedDB attempts
+  fill_blank: 'Fill in the Blank (Legacy)',
+  direct: 'Direct Factual (Legacy)',
+  conceptual: 'Conceptual (Legacy)',
+  application: 'Application-Based (Legacy)',
+  assertion_reason: 'Assertion & Reason (Legacy)',
 };
 
 export const QUESTION_TYPE_SHORT = {

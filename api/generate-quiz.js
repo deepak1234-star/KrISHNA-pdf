@@ -3,6 +3,7 @@ import {
   generateChunkWithGemini,
   verifyQuestionsWithGemini,
 } from '../server/geminiService.js';
+import { ALLOWED_QUESTION_TYPES } from '../server/questionValidator.js';
 
 export async function POST(request) {
   const startedAt = performance.now();
@@ -54,15 +55,28 @@ export async function POST(request) {
 
     const parsedCount = Number.parseInt(body?.questionCount, 10);
     const questionCount = Number.isInteger(parsedCount) && parsedCount > 0 ? parsedCount : 5;
-    const questionTypes = Array.isArray(body?.questionTypes) && body.questionTypes.length > 0
-      ? body.questionTypes
-      : ['mcq', 'fill_blank', 'true_false', 'direct', 'match'];
+    const requestedTypes = Array.isArray(body?.questionTypes) ? body.questionTypes : ALLOWED_QUESTION_TYPES;
+    const questionTypes = requestedTypes.filter((t) => ALLOWED_QUESTION_TYPES.includes(t));
+
+    if (questionTypes.length === 0) {
+      outcome = 'bad_request';
+      return Response.json(
+        {
+          ok: false,
+          code: 'INVALID_TYPES',
+          message: 'Only mcq, match, and true_false question types are supported.',
+        },
+        { status: 400 }
+      );
+    }
+
     const difficulty = ['easy', 'medium', 'hard', 'very_hard'].includes(body?.difficulty)
       ? body.difficulty
       : 'medium';
 
     const result = await generateChunkWithGemini({
       pages,
+      pdfId: body?.pdfId || null,
       questionCount,
       questionTypes,
       difficulty,
