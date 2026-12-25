@@ -1,5 +1,5 @@
 const DB_NAME = 'QuizForgePDF_DB';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 export const CURRENT_BACKUP_SCHEMA_VERSION = 2;
 export const SUPPORTED_BACKUP_SCHEMA_VERSIONS = [1, 2];
 
@@ -8,6 +8,8 @@ const STORES = {
   QUIZZES: 'quizzes',
   ATTEMPTS: 'attempts',
   METADATA: 'metadata',
+  GENERATION_SESSIONS: 'generation_sessions',
+  KNOWLEDGE_INDEX: 'knowledge_index',
 };
 
 function normalizeDbError(err, fallbackMessage) {
@@ -85,6 +87,16 @@ function openDatabase() {
 
       if (!db.objectStoreNames.contains(STORES.METADATA)) {
         db.createObjectStore(STORES.METADATA, { keyPath: 'key' });
+      }
+
+      if (!db.objectStoreNames.contains(STORES.GENERATION_SESSIONS)) {
+        const sessionStore = db.createObjectStore(STORES.GENERATION_SESSIONS, { keyPath: 'id' });
+        sessionStore.createIndex('pdfId', 'pdfId', { unique: false });
+        sessionStore.createIndex('updatedAt', 'updatedAt', { unique: false });
+      }
+
+      if (!db.objectStoreNames.contains(STORES.KNOWLEDGE_INDEX)) {
+        db.createObjectStore(STORES.KNOWLEDGE_INDEX, { keyPath: 'pdfId' });
       }
     };
 
@@ -230,6 +242,50 @@ export async function deleteAttempt(id) {
 
 export async function clearAllAttempts() {
   await withStore(STORES.ATTEMPTS, 'readwrite', (store) => store.clear());
+}
+
+// Persistent Document Knowledge Index Cache (Stage C)
+export async function saveKnowledgeCache(pdfId, cachePayload) {
+  if (!pdfId) return null;
+  const record = {
+    pdfId,
+    ...cachePayload,
+    updatedAt: new Date().toISOString(),
+  };
+  await withStore(STORES.KNOWLEDGE_INDEX, 'readwrite', (store) => store.put(record));
+  return record;
+}
+
+export async function getKnowledgeCache(pdfId) {
+  if (!pdfId) return null;
+  return withStore(STORES.KNOWLEDGE_INDEX, 'readonly', (store) => store.get(pdfId));
+}
+
+// Persistent Generation Sessions (Stage B/D + Batch Resumption)
+export async function saveGenerationSession(sessionRecord) {
+  const record = {
+    ...sessionRecord,
+    id: sessionRecord.id || generateId('gsess'),
+    updatedAt: new Date().toISOString(),
+    createdAt: sessionRecord.createdAt || new Date().toISOString(),
+  };
+  await withStore(STORES.GENERATION_SESSIONS, 'readwrite', (store) => store.put(record));
+  return record;
+}
+
+export async function getGenerationSession(id) {
+  if (!id) return null;
+  return withStore(STORES.GENERATION_SESSIONS, 'readonly', (store) => store.get(id));
+}
+
+export async function getAllGenerationSessions() {
+  const list = await withStore(STORES.GENERATION_SESSIONS, 'readonly', (store) => store.getAll());
+  return (list || []).sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt));
+}
+
+export async function deleteGenerationSession(id) {
+  if (!id) return;
+  await withStore(STORES.GENERATION_SESSIONS, 'readwrite', (store) => store.delete(id));
 }
 
 // Export / Import JSON Backup

@@ -40,6 +40,9 @@ export default function QuizGeneratorView({
   onSelectPdfId,
   onUploadPdf,
   onGenerateQuiz,
+  onAcceptPartialQuiz,
+  onDiscardGenerationSession,
+  generationSessions = [],
   onStartQuiz,
   onNavigateLibrary,
   aiStatus = { aiConfigured: false, model: null },
@@ -94,13 +97,14 @@ export default function QuizGeneratorView({
     );
   };
 
-  const runGeneration = async (isRegenerate = false) => {
+  const runGeneration = async (isRegenerate = false, resumeSessionObj = null) => {
     setErrorMsg('');
     if (!selectedPdf) {
       setErrorMsg('Please upload or select a PDF first.');
       return;
     }
-    if (!parsedCount) {
+    const targetCount = resumeSessionObj?.requestedCount || parsedCount;
+    if (!targetCount) {
       setErrorMsg('Question count must be a positive whole number (1 or greater).');
       return;
     }
@@ -108,7 +112,9 @@ export default function QuizGeneratorView({
       setErrorMsg('Exam time limit must be a positive whole number of minutes (1 or greater).');
       return;
     }
-    if (activeTypes.length === 0) {
+    const targetTypes =
+      resumeSessionObj?.questionTypes?.filter((t) => ACTIVE_QUESTION_TYPES.includes(t)) || activeTypes;
+    if (targetTypes.length === 0) {
       setErrorMsg('Select at least one question type (MCQ, Match the Following, or True / False).');
       return;
     }
@@ -119,13 +125,14 @@ export default function QuizGeneratorView({
     const result = await onGenerateQuiz({
       pdf: selectedPdf,
       title: title.trim() || `${selectedPdf.name.replace(/\.pdf$/i, '')} Quiz`,
-      questionCount: parsedCount,
+      questionCount: targetCount,
       timeLimitMinutes: mode === 'exam' ? parsedTimeLimit : null,
-      questionTypes: activeTypes,
-      difficulty,
+      questionTypes: targetTypes,
+      difficulty: resumeSessionObj?.difficulty || difficulty,
       verifyAnswers,
       excludeSignatures: excludeSigs,
       excludeQuestions: excludeQs,
+      resumeSession: resumeSessionObj,
     });
 
     if (result?.error) {
@@ -134,10 +141,25 @@ export default function QuizGeneratorView({
       return;
     }
 
+    if (result?.pendingPartialQuiz) {
+      setGeneratedResult({
+        quiz: null,
+        pendingPartialQuiz: result.pendingPartialQuiz,
+        sessionId: result.sessionId,
+        requestedCount: result.requestedCount,
+        generatedCount: result.generatedCount,
+        shortfallReason: result.shortfallReason,
+        coverageManifest: result.coverageManifest,
+        warnings: result.warnings,
+        configuredTimeLimit: mode === 'exam' ? parsedTimeLimit : null,
+      });
+      return;
+    }
+
     if (result?.quiz) {
       setGeneratedResult({
         ...result,
-        requestedCount: parsedCount,
+        requestedCount: targetCount,
         generatedCount: result.quiz.questions.length,
         configuredTimeLimit: mode === 'exam' ? parsedTimeLimit : null,
       });
@@ -156,6 +178,32 @@ export default function QuizGeneratorView({
       }
     }
   };
+
+  const handleConfirmPartialSet = async () => {
+    if (!generatedResult?.pendingPartialQuiz || !onAcceptPartialQuiz) return;
+    const savedQuiz = await onAcceptPartialQuiz(
+      generatedResult.pendingPartialQuiz,
+      generatedResult.sessionId
+    );
+    setGeneratedResult({
+      quiz: savedQuiz,
+      requestedCount: generatedResult.requestedCount,
+      generatedCount: savedQuiz.questions.length,
+      coverageManifest: generatedResult.coverageManifest,
+      warnings: generatedResult.warnings,
+      configuredTimeLimit: generatedResult.configuredTimeLimit,
+    });
+    const newSigs = savedQuiz.questions.map((q) => q.factSignature).filter(Boolean);
+    const newQs = savedQuiz.questions.map((q) => q.question).filter(Boolean);
+    setUsedSignatures(newSigs);
+    setUsedQuestions(newQs);
+  };
+
+  const resumableSessionsForPdf = selectedPdf
+    ? generationSessions.filter(
+        (s) => s.pdfId === selectedPdf.id && s.status !== 'completed'
+      )
+    : [];
 
   const failedPagesCount =
     selectedPdf?.failedPagesCount ??
@@ -469,34 +517,90 @@ export default function QuizGeneratorView({
               </label>
             </div>
 
-            {/* AI Generation Progress Bar */}
-            {aiGenerating && (
-              <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 p-4">
-                <div className="flex items-center gap-2 text-xs font-semibold text-indigo-800">
-                  <Loader2 className="h-4 w-4 animate-spin text-indigo-600" />
-                  <span>{aiProgress?.message || 'Generating questions with Gemini AI...'}</span>
+            {/* Resumable Generation Sessions Banner */}
+            {!aiGenerating && resumableSessionsForPdf.length > 0 && (
+              <div className="space-y-2 rounded-xl border border-indigo-200 bg-indigo-50/70 p-3.5 text-xs">
+                <div className="font-semibold text-indigo-950">
+                  Saved Incomplete Generation Session Found
                 </div>
-                {aiProgress?.totalChunks > 0 && (
-                  <div className="mt-2.5">
-                    <div className="h-2 w-full overflow-hidden rounded-full bg-indigo-100">
-                      <div
-                        className="h-full bg-indigo-600 transition-all"
-                        style={{
-                          width: `${Math.min(
-                            100,
-                            Math.round((aiProgress.currentChunk / aiProgress.totalChunks) * 100)
-                          )}%`,
-                        }}
-                      />
+                {resumableSessionsForPdf.slice(0, 2).map((sess) => {
+                  const readyCount = sess.collectedQuestions?.length || 0;
+                  const target = sess.requestedCount || 10;
+                  return (
+                    <div
+                      key={sess.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-100 bg-white px-3 py-2"
+                    >
+                      <div className="text-slate-700">
+                        <span className="font-semibold text-slate-900">
+                          {readyCount} / {target} validated
+                        </span>{' '}
+                        • {DIFFICULTY_LABELS[sess.difficulty] || sess.difficulty} • Batch #{sess.batchNumber || 1}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => runGeneration(false, sess)}
+                          className="rounded-md bg-indigo-600 px-2.5 py-1 font-semibold text-white hover:bg-indigo-700"
+                        >
+                          Resume ({Math.max(0, target - readyCount)} remaining)
+                        </button>
+                        {onDiscardGenerationSession && (
+                          <button
+                            type="button"
+                            onClick={() => onDiscardGenerationSession(sess.id)}
+                            className="rounded-md border border-slate-200 px-2 py-1 text-slate-600 hover:bg-slate-50"
+                          >
+                            Discard
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <div className="mt-1 flex justify-between text-[11px] text-indigo-700">
-                      <span>
-                        Section {aiProgress.currentChunk} / {aiProgress.totalChunks}
-                      </span>
-                      <span>{aiProgress.generatedSoFar || 0} candidate(s) ready</span>
-                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Real-Time Full PDF Analysis & Iterative Batch Telemetry */}
+            {aiGenerating && (
+              <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 p-4" data-testid="ai-generation-telemetry">
+                <div className="flex items-center gap-2 text-xs font-semibold text-indigo-900">
+                  <Loader2 className="h-4 w-4 animate-spin text-indigo-600" />
+                  <span>{aiProgress?.message || 'Analyzing full PDF & generating questions with Gemini AI...'}</span>
+                </div>
+
+                <div className="mt-3 grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-3">
+                  <div className="rounded-md bg-white px-2.5 py-1.5">
+                    <span className="text-slate-500">Total Pages: </span>
+                    <strong className="text-slate-900">{aiProgress?.coverageManifest?.totalPages ?? selectedPdf?.pageCount ?? 0}</strong>
                   </div>
-                )}
+                  <div className="rounded-md bg-white px-2.5 py-1.5">
+                    <span className="text-slate-500">Analysed: </span>
+                    <strong className="text-slate-900">
+                      {aiProgress?.coverageManifest?.analyzedPagesCount ?? 0} ({aiProgress?.coverageManifest?.analysisComplete ? 'Complete' : 'In Progress'})
+                    </strong>
+                  </div>
+                  <div className="rounded-md bg-white px-2.5 py-1.5">
+                    <span className="text-slate-500">OCR / Failed: </span>
+                    <strong className="text-slate-900">
+                      {aiProgress?.coverageManifest?.ocrPagesCount ?? 0} OCR / {aiProgress?.coverageManifest?.failedPagesCount ?? 0} Failed
+                    </strong>
+                  </div>
+                  <div className="rounded-md bg-white px-2.5 py-1.5">
+                    <span className="text-slate-500">Valid / Requested: </span>
+                    <strong className="text-indigo-700">
+                      {aiProgress?.validCount ?? 0} / {aiProgress?.requestedCount ?? parsedCount ?? 0}
+                    </strong>
+                  </div>
+                  <div className="rounded-md bg-white px-2.5 py-1.5">
+                    <span className="text-slate-500">Remaining: </span>
+                    <strong className="text-slate-900">{aiProgress?.remainingCount ?? parsedCount ?? 0}</strong>
+                  </div>
+                  <div className="rounded-md bg-white px-2.5 py-1.5">
+                    <span className="text-slate-500">Current Batch: </span>
+                    <strong className="text-slate-900">#{aiProgress?.batchNumber || 0}</strong>
+                  </div>
+                </div>
               </div>
             )}
 
@@ -569,7 +673,85 @@ export default function QuizGeneratorView({
 
             {generatedResult && (
               <div className="rounded-xl border border-slate-200 bg-white p-5">
-                {generatedResult.quiz ? (
+                {generatedResult.pendingPartialQuiz ? (
+                  <>
+                    <div className="flex items-center gap-2 text-amber-700">
+                      <AlertTriangle className="h-5 w-5" />
+                      <h3 className="text-sm font-bold">
+                        Partial Set Ready ({generatedResult.generatedCount} / {generatedResult.requestedCount} Questions)
+                      </h3>
+                    </div>
+
+                    <div className="mt-2.5 space-y-1.5 rounded-lg border border-amber-100 bg-amber-50/60 p-3 text-xs text-slate-700">
+                      <div className="flex justify-between">
+                        <span>Requested vs. Generated</span>
+                        <span className="font-semibold text-slate-900">
+                          {generatedResult.generatedCount} / {generatedResult.requestedCount}
+                        </span>
+                      </div>
+                      {generatedResult.coverageManifest && (
+                        <div className="flex justify-between">
+                          <span>PDF Pages Analysed</span>
+                          <span className="font-semibold text-slate-900">
+                            {generatedResult.coverageManifest.analyzedPagesCount} /{' '}
+                            {generatedResult.coverageManifest.totalPages}
+                          </span>
+                        </div>
+                      )}
+                      <div className="flex justify-between">
+                        <span>Duration</span>
+                        <span className="font-semibold text-slate-900">
+                          {mode === 'exam' && parsedTimeLimit
+                            ? `${parsedTimeLimit} minute(s)`
+                            : 'Untimed (Practice)'}
+                        </span>
+                      </div>
+                    </div>
+
+                    {generatedResult.shortfallReason && (
+                      <p className="mt-3 text-xs leading-relaxed text-amber-900">
+                        {generatedResult.shortfallReason}
+                      </p>
+                    )}
+
+                    <div className="mt-4 flex flex-col gap-2">
+                      <button
+                        type="button"
+                        disabled={aiGenerating}
+                        onClick={() => {
+                          const existingSession = generationSessions.find(
+                            (s) => s.id === generatedResult.sessionId
+                          );
+                          if (existingSession) {
+                            runGeneration(false, existingSession);
+                          } else {
+                            runGeneration(false, {
+                              id: generatedResult.sessionId,
+                              requestedCount: generatedResult.requestedCount,
+                              difficulty: generatedResult.pendingPartialQuiz.config?.difficulty,
+                              questionTypes: generatedResult.pendingPartialQuiz.config?.questionTypes,
+                              collectedQuestions: generatedResult.pendingPartialQuiz.questions,
+                              analyzedPages: [],
+                            });
+                          }
+                        }}
+                        className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-60"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        Continue Generating Remaining ({Math.max(0, generatedResult.requestedCount - generatedResult.generatedCount)})
+                      </button>
+                      <button
+                        type="button"
+                        disabled={aiGenerating}
+                        onClick={handleConfirmPartialSet}
+                        className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-emerald-600 bg-emerald-50 px-4 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        Accept Partial Set ({generatedResult.generatedCount} Questions)
+                      </button>
+                    </div>
+                  </>
+                ) : generatedResult.quiz ? (
                   <>
                     <div className="flex items-center gap-2 text-emerald-700">
                       <CheckCircle2 className="h-5 w-5" />
@@ -585,6 +767,15 @@ export default function QuizGeneratorView({
                           {generatedResult.generatedCount} / {generatedResult.requestedCount}
                         </span>
                       </div>
+                      {generatedResult.coverageManifest && (
+                        <div className="flex justify-between">
+                          <span>PDF Pages Analysed</span>
+                          <span className="font-semibold text-slate-900">
+                            {generatedResult.coverageManifest.analyzedPagesCount} /{' '}
+                            {generatedResult.coverageManifest.totalPages}
+                          </span>
+                        </div>
+                      )}
                       <div className="flex justify-between">
                         <span>Difficulty</span>
                         <span className="font-semibold text-slate-900">
@@ -620,6 +811,7 @@ export default function QuizGeneratorView({
                     <div className="mt-4 flex flex-col gap-2">
                       <button
                         type="button"
+                        disabled={aiGenerating}
                         onClick={() =>
                           onStartQuiz(
                             generatedResult.quiz,
@@ -627,7 +819,7 @@ export default function QuizGeneratorView({
                             mode === 'exam' ? parsedTimeLimit : null
                           )
                         }
-                        className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700"
+                        className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
                       >
                         <Play className="h-4 w-4" />
                         Start {mode === 'practice' ? 'Practice' : 'Exam'} Quiz

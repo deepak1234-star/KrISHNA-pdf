@@ -159,7 +159,7 @@ describe('User-Controlled Question Count, Time Limit, Deadline Persistence & Aut
     vi.useRealTimers();
   });
 
-  it('accepts uncapped manual question count (>50), custom exam duration, and displays pre-start summary without filler', async () => {
+  it('accepts uncapped manual question count (>50), custom exam duration, and displays pre-start summary without filler', { timeout: 12000 }, async () => {
     const user = userEvent.setup();
     const origFetch = globalThis.fetch;
 
@@ -190,6 +190,26 @@ describe('User-Controlled Question Count, Time Limit, Deadline Persistence & Aut
       }
       if (String(url).includes('/api/generate-quiz')) {
         const body = JSON.parse(init.body);
+        if (body.action === 'analyze_chunk') {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              model: 'gemini-3.5-flash',
+              analyzedPages: body.pages.map((p) => p.pageNumber),
+              sections: [{ sectionTitle: 'Polity & Monetary Policy', startPage: 1, endPage: 2, keyFacts: [] }],
+              facts: [
+                {
+                  sectionTitle: 'Polity',
+                  category: 'concept',
+                  fact: 'Repo rate is central bank short-term lending rate against government securities.',
+                  sourcePage: 1,
+                  supportingPassage: 'Repo rate is the interest rate at which the central bank lends short-term funds.',
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
         if (body.action === 'verify') {
           return new Response(
             JSON.stringify({
@@ -215,9 +235,12 @@ describe('User-Controlled Question Count, Time Limit, Deadline Persistence & Aut
     try {
       render(<App />);
 
-      await waitFor(() => {
-        expect(screen.getByText('Polity_Economics.pdf')).toBeInTheDocument();
-      });
+      await waitFor(
+        () => {
+          expect(screen.getByText('Polity_Economics.pdf')).toBeInTheDocument();
+        },
+        { timeout: 4000 }
+      );
 
       await user.click(screen.getByRole('button', { name: /Quiz Generator/i }));
 
@@ -238,15 +261,28 @@ describe('User-Controlled Question Count, Time Limit, Deadline Persistence & Aut
       await user.click(screen.getByRole('button', { name: /^Generate Quiz$/i }));
       expect(screen.getByText(/Question count must be a positive whole number/i)).toBeInTheDocument();
 
-      // Valid high count (75) returns high-quality generated count (1) without filler
+      // Valid high count (75) returns partial set (1/75); Start Quiz must stay locked until user explicitly accepts
       await user.clear(countInput);
       await user.type(countInput, '75');
       await user.click(screen.getByRole('button', { name: /^Generate Quiz$/i }));
 
-      await waitFor(() => {
-        expect(screen.getByText(/Requested vs\. Generated/i)).toBeInTheDocument();
-      });
+      await waitFor(
+        () => {
+          expect(screen.getByRole('button', { name: /Accept Partial Set/i })).toBeInTheDocument();
+        },
+        { timeout: 4000 }
+      );
+      expect(screen.queryByRole('button', { name: /Start Exam Quiz/i })).not.toBeInTheDocument();
       expect(screen.getByText(/90 minute\(s\)/i)).toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: /Accept Partial Set/i }));
+
+      await waitFor(
+        () => {
+          expect(screen.getByRole('button', { name: /Start Exam Quiz/i })).toBeInTheDocument();
+        },
+        { timeout: 4000 }
+      );
 
       expect(loadActiveSession()).toBeNull();
       await user.click(screen.getByRole('button', { name: /Start Exam Quiz/i }));

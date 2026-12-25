@@ -1,5 +1,6 @@
 import { metric } from '@vercel/functions';
 import {
+  analyzeChunkWithGemini,
   generateChunkWithGemini,
   verifyQuestionsWithGemini,
 } from '../server/geminiService.js';
@@ -22,7 +23,13 @@ export async function POST(request) {
       );
     }
 
-    action = body?.action === 'verify' ? 'verify' : 'generate_chunk';
+    if (body?.action === 'verify') {
+      action = 'verify';
+    } else if (body?.action === 'analyze_chunk') {
+      action = 'analyze_chunk';
+    } else {
+      action = 'generate_chunk';
+    }
     const pages = Array.isArray(body?.pages) ? body.pages : [];
 
     if (pages.length === 0) {
@@ -31,6 +38,22 @@ export async function POST(request) {
         { ok: false, code: 'MISSING_PAGES', message: 'PDF pages text is required.' },
         { status: 400 }
       );
+    }
+
+    if (action === 'analyze_chunk') {
+      const result = await analyzeChunkWithGemini({
+        pages,
+        chunkIndex: Number.parseInt(body?.chunkIndex, 10) || 1,
+        totalChunks: Number.parseInt(body?.totalChunks, 10) || 1,
+        model: body?.model,
+      });
+
+      metric('quiz.ai_analyze', result.facts.length, {
+        outcome: 'success',
+        model: result.model,
+      });
+
+      return Response.json({ ok: true, ...result });
     }
 
     if (action === 'verify') {
@@ -74,6 +97,7 @@ export async function POST(request) {
       ? body.difficulty
       : 'medium';
 
+    const parsedBatchNum = Number.parseInt(body?.batchNumber, 10);
     const result = await generateChunkWithGemini({
       pages,
       pdfId: body?.pdfId || null,
@@ -82,6 +106,8 @@ export async function POST(request) {
       difficulty,
       excludeQuestions: Array.isArray(body?.excludeQuestions) ? body.excludeQuestions : [],
       excludeSignatures: Array.isArray(body?.excludeSignatures) ? body.excludeSignatures : [],
+      knowledgeFacts: Array.isArray(body?.knowledgeFacts) ? body.knowledgeFacts : [],
+      batchNumber: Number.isInteger(parsedBatchNum) && parsedBatchNum > 0 ? parsedBatchNum : 1,
       model: body?.model,
     });
 

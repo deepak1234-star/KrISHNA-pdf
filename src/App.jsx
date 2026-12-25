@@ -20,11 +20,13 @@ import {
 import {
   clearAllAttempts,
   deleteAttempt,
+  deleteGenerationSession,
   deletePdf,
   deleteQuiz,
   exportBackupData,
   generateId,
   getAllAttempts,
+  getAllGenerationSessions,
   getAllPdfs,
   getAllQuizzes,
   importBackupData,
@@ -59,6 +61,7 @@ export default function App() {
   const [aiStatus, setAiStatus] = useState({ aiConfigured: false, model: null });
   const [aiGenerating, setAiGenerating] = useState(false);
   const [aiProgress, setAiProgress] = useState(null);
+  const [generationSessions, setGenerationSessions] = useState([]);
 
   const [activeRunner, setActiveRunner] = useState(() => loadActiveSession()); // active exam/practice session
   const [reviewState, setReviewState] = useState(null); // { attempt, focus }
@@ -74,26 +77,39 @@ export default function App() {
   };
 
   const refreshFromDb = async () => {
-    const [loadedPdfs, loadedQuizzes, loadedAttempts] = await Promise.all([
+    const [loadedPdfs, loadedQuizzes, loadedAttempts, loadedSessions] = await Promise.all([
       getAllPdfs(),
       getAllQuizzes(),
       getAllAttempts(),
+      getAllGenerationSessions().catch(() => []),
     ]);
     setPdfs(loadedPdfs);
     setQuizzes(loadedQuizzes);
     setAttempts(loadedAttempts);
+    setGenerationSessions(loadedSessions);
     setSelectedPdfId((prev) => prev || loadedPdfs[0]?.id || '');
   };
 
   useEffect(() => {
     let active = true;
-    Promise.all([getAllPdfs(), getAllQuizzes(), getAllAttempts(), fetchAiStatus()])
-      .then(([loadedPdfs, loadedQuizzes, loadedAttempts, serverAiStatus]) => {
+    fetchAiStatus()
+      .then((serverAiStatus) => {
+        if (active) setAiStatus(serverAiStatus);
+      })
+      .catch(() => {});
+
+    Promise.all([
+      getAllPdfs(),
+      getAllQuizzes(),
+      getAllAttempts(),
+      getAllGenerationSessions().catch(() => []),
+    ])
+      .then(([loadedPdfs, loadedQuizzes, loadedAttempts, loadedSessions]) => {
         if (!active) return;
         setPdfs(loadedPdfs);
         setQuizzes(loadedQuizzes);
         setAttempts(loadedAttempts);
-        setAiStatus(serverAiStatus);
+        setGenerationSessions(loadedSessions);
         if (loadedPdfs.length > 0) {
           setSelectedPdfId(loadedPdfs[0].id);
         }
@@ -153,6 +169,10 @@ export default function App() {
         pageStatuses: extracted.pageStatuses,
         processedPagesCount: extracted.processedPagesCount,
         failedPagesCount: extracted.failedPagesCount,
+        nativePagesCount: extracted.nativePagesCount,
+        ocrPagesCount: extracted.ocrPagesCount,
+        visionPagesCount: extracted.visionPagesCount,
+        manifest: extracted.manifest,
         fullText: extracted.fullText,
         wordCount: extracted.wordCount,
         charCount: extracted.charCount,
@@ -208,6 +228,8 @@ export default function App() {
     verifyAnswers = true,
     excludeSignatures = [],
     excludeQuestions = [],
+    resumeSession = null,
+    allowPartialSaveImmediately = false,
   }) => {
     const validTypes = (questionTypes || []).filter((t) => ALLOWED_AI_TYPES.includes(t));
     const effectiveTypes = validTypes.length > 0 ? validTypes : ALLOWED_AI_TYPES;
@@ -217,8 +239,21 @@ export default function App() {
       phase: 'starting',
       currentChunk: 0,
       totalChunks: 1,
-      generatedSoFar: 0,
-      message: 'Preparing PDF chunks for Gemini AI...',
+      batchNumber: resumeSession?.batchNumber || 0,
+      requestedCount: questionCount,
+      validCount: resumeSession?.collectedQuestions?.length || 0,
+      remainingCount: Math.max(0, questionCount - (resumeSession?.collectedQuestions?.length || 0)),
+      generatedSoFar: resumeSession?.collectedQuestions?.length || 0,
+      coverageManifest: {
+        totalPages: pdf.pageCount,
+        analyzedPagesCount: resumeSession?.analyzedPages?.length || 0,
+        ocrPagesCount: (pdf.pageStatuses || []).filter((s) => s.method === 'ocr').length,
+        failedPagesCount: pdf.failedPagesCount || 0,
+        analysisComplete: false,
+      },
+      message: resumeSession
+        ? `Resuming generation session (${resumeSession.collectedQuestions?.length || 0}/${questionCount} ready)...`
+        : 'Starting full PDF analysis & iterative batch generation with Gemini AI...',
     });
 
     try {
@@ -226,25 +261,39 @@ export default function App() {
         pdf.pages,
         {
           pdfId: pdf.id,
+          pdfName: pdf.name,
+          totalPdfPages: pdf.pageCount,
+          pageStatuses: pdf.pageStatuses || [],
           questionCount,
           questionTypes: effectiveTypes,
           difficulty,
           verifyAnswers,
           excludeSignatures,
           excludeQuestions,
+          resumeSession,
           model: aiStatus.model || undefined,
         },
         (progress) => setAiProgress(progress)
       );
 
+      getAllGenerationSessions()
+        .then((list) => setGenerationSessions(list))
+        .catch(() => {});
+
       if (output.questions.length === 0) {
         const msg =
+          output.shortfallReason ||
           (output.warnings && output.warnings[0]) ||
           'Gemini could not extract enough verifiable questions from this PDF for the selected settings.';
-        return { quiz: null, warnings: output.warnings, error: msg };
+        return {
+          quiz: null,
+          warnings: output.warnings,
+          coverageManifest: output.coverageManifest,
+          error: msg,
+        };
       }
 
-      const quizRecord = await saveQuiz({
+      const quizPayload = {
         title,
         pdfId: pdf.id,
         pdfName: pdf.name,
@@ -255,19 +304,65 @@ export default function App() {
           difficulty,
           engineMode: 'ai',
           model: output.model || aiStatus.model || 'gemini-3.5-flash',
+          coverageManifest: output.coverageManifest,
         },
         questions: output.questions,
-      });
+      };
+
+      if (output.isPartial && !allowPartialSaveImmediately) {
+        return {
+          quiz: null,
+          pendingPartialQuiz: quizPayload,
+          sessionId: output.sessionId,
+          requestedCount: output.requestedCount,
+          generatedCount: output.generatedCount,
+          shortfallReason: output.shortfallReason,
+          coverageManifest: output.coverageManifest,
+          warnings: output.warnings,
+        };
+      }
+
+      const quizRecord = await saveQuiz(quizPayload);
+      if (output.sessionId) {
+        await deleteGenerationSession(output.sessionId).catch(() => {});
+        setGenerationSessions((prev) => prev.filter((s) => s.id !== output.sessionId));
+      }
 
       setQuizzes((prev) => [quizRecord, ...prev]);
       showToast(`Generated ${quizRecord.questions.length} Gemini AI question(s).`);
-      return { quiz: quizRecord, warnings: output.warnings };
+      return {
+        quiz: quizRecord,
+        warnings: output.warnings,
+        coverageManifest: output.coverageManifest,
+      };
     } catch (err) {
-      return { error: err.message || 'Gemini AI generation failed.' };
+      getAllGenerationSessions()
+        .then((list) => setGenerationSessions(list))
+        .catch(() => {});
+      return {
+        error: err.message || 'Gemini AI generation failed.',
+        sessionId: err.sessionId || null,
+      };
     } finally {
       setAiGenerating(false);
       setAiProgress(null);
     }
+  };
+
+  const handleAcceptPartialQuiz = async (pendingPartialQuiz, sessionId = null) => {
+    const quizRecord = await saveQuiz(pendingPartialQuiz);
+    if (sessionId) {
+      await deleteGenerationSession(sessionId).catch(() => {});
+      setGenerationSessions((prev) => prev.filter((s) => s.id !== sessionId));
+    }
+    setQuizzes((prev) => [quizRecord, ...prev]);
+    showToast(`Saved ${quizRecord.questions.length} validated Gemini AI question(s).`);
+    return quizRecord;
+  };
+
+  const handleDiscardGenerationSession = async (sessionId) => {
+    await deleteGenerationSession(sessionId).catch(() => {});
+    setGenerationSessions((prev) => prev.filter((s) => s.id !== sessionId));
   };
 
   const handleRegenerateQuiz = async (existingQuiz, linkedPdf) => {
@@ -290,6 +385,7 @@ export default function App() {
       verifyAnswers: true,
       excludeSignatures,
       excludeQuestions,
+      allowPartialSaveImmediately: true,
     });
 
     if (res?.error) {
@@ -633,6 +729,9 @@ export default function App() {
               onSelectPdfId={setSelectedPdfId}
               onUploadPdf={handleUploadPdf}
               onGenerateQuiz={handleGenerateQuiz}
+              onAcceptPartialQuiz={handleAcceptPartialQuiz}
+              onDiscardGenerationSession={handleDiscardGenerationSession}
+              generationSessions={generationSessions}
               onStartQuiz={handleStartQuiz}
               onNavigateLibrary={() => setActiveView('library')}
               aiStatus={aiStatus}

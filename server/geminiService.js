@@ -8,6 +8,7 @@ export const DEFAULT_GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flas
 
 const REQUEST_TIMEOUT_MS = 45000;
 const MAX_RETRIES = 2;
+const DEFAULT_MAX_OUTPUT_TOKENS = 8192;
 
 const TYPE_DESCRIPTIONS = {
   mcq: 'Multiple Choice Question (type: "mcq"): Crisp, examination-oriented stem with exactly 4 plausible, distinct options and one unambiguously correct answer.',
@@ -113,6 +114,40 @@ const VERIFICATION_SCHEMA = {
   required: ['results'],
 };
 
+const ANALYSIS_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    sections: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          sectionTitle: { type: Type.STRING },
+          startPage: { type: Type.INTEGER },
+          endPage: { type: Type.INTEGER },
+          connections: { type: Type.ARRAY, items: { type: Type.STRING } },
+          keyFacts: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                category: { type: Type.STRING },
+                fact: { type: Type.STRING },
+                sourcePage: { type: Type.INTEGER },
+                supportingPassage: { type: Type.STRING },
+                keywords: { type: Type.ARRAY, items: { type: Type.STRING } },
+              },
+              required: ['category', 'fact', 'sourcePage', 'supportingPassage'],
+            },
+          },
+        },
+        required: ['sectionTitle', 'startPage', 'endPage', 'keyFacts'],
+      },
+    },
+  },
+  required: ['sections'],
+};
+
 export function getGeminiConfig() {
   const apiKey = process.env.GEMINI_API_KEY || '';
   const model = process.env.GEMINI_MODEL || 'gemini-3.5-flash';
@@ -146,6 +181,13 @@ function classifyGeminiError(err) {
       code: 'RATE_LIMIT',
       message:
         'Gemini API rate limit or quota exceeded. Please wait briefly and try again.',
+    };
+  }
+  if (/token|context|payload|too large|max_tokens/i.test(rawMsg)) {
+    return {
+      status: 413,
+      code: 'TOKEN_LIMIT',
+      message: 'Input chunk exceeded Gemini token limits and will be split into a smaller batch.',
     };
   }
   if (status === 404 || /not found|not supported/i.test(rawMsg)) {
@@ -242,7 +284,131 @@ function parseJsonSafe(text) {
 }
 
 /**
- * Generate & deterministically validate quiz questions for a chunk of PDF pages using Gemini.
+ * Stage B: Analyze a chunk of PDF pages to extract a structured knowledge index
+ * (concepts, definitions, facts, names, dates, events, relationships, tables, comparisons).
+ */
+export async function analyzeChunkWithGemini({
+  pages,
+  chunkIndex = 1,
+  totalChunks = 1,
+  model: modelOverride,
+}) {
+  const ai = getAiClient();
+  const model = (modelOverride || process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL).trim();
+
+  const validPageNums = new Set(pages.map((p) => p.pageNumber));
+  const minPage = Math.min(...pages.map((p) => p.pageNumber));
+  const maxPage = Math.max(...pages.map((p) => p.pageNumber));
+
+  const formattedPages = pages
+    .map((p) => `=== PAGE ${p.pageNumber} ===\n${p.text}`)
+    .join('\n\n');
+
+  const systemInstruction = `You are a meticulous academic document analyst building a comprehensive Knowledge Index.
+Analyze ALL pages provided in chunk ${chunkIndex} of ${totalChunks} thoroughly—do not skip tables, definitions, names, dates, events, or conceptual comparisons.
+
+For each logical topic/section in these pages, extract:
+1. "sectionTitle": concise chapter/topic/heading name.
+2. "startPage" and "endPage": integer page bounds within ${minPage}..${maxPage}.
+3. "connections": concise conceptual relationships linking ideas across sentences or pages.
+4. "keyFacts": structured study items covering EVERY significant educational point in the chunk:
+   - "category": one of "concept", "definition", "fact", "name", "date", "event", "relationship", "table", "comparison", "detail".
+   - "fact": crisp, self-contained factual or analytical proposition directly supported by the text.
+   - "sourcePage": integer page number matching === PAGE N ===.
+   - "supportingPassage": verbatim short supporting sentence or table row copied from that page.
+   - "keywords": 2-4 concise domain terms.
+Never invent outside information.`;
+
+  let rawResponse;
+  try {
+    rawResponse = await callGeminiWithRetry(() =>
+      ai.models.generateContent({
+        model,
+        contents: `DOCUMENT CHUNK ${chunkIndex}/${totalChunks}:\n${formattedPages}`,
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: ANALYSIS_SCHEMA,
+          temperature: 0.15,
+          maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
+        },
+      })
+    );
+  } catch (err) {
+    const classified = classifyGeminiError(err);
+    const wrapped = new Error(classified.message);
+    wrapped.status = classified.status;
+    wrapped.code = classified.code;
+    throw wrapped;
+  }
+
+  let parsed;
+  try {
+    parsed = parseJsonSafe(rawResponse.text);
+  } catch {
+    const finishReason = rawResponse?.candidates?.[0]?.finishReason;
+    const isTruncated = finishReason === 'MAX_TOKENS';
+    const err = new Error(
+      isTruncated
+        ? 'Gemini analysis response truncated at token limit; splitting chunk.'
+        : 'Gemini returned malformed analysis JSON.'
+    );
+    err.status = 502;
+    err.code = isTruncated ? 'RESPONSE_TRUNCATED' : 'MALFORMED_JSON';
+    throw err;
+  }
+
+  const rawSections = Array.isArray(parsed?.sections) ? parsed.sections : [];
+  const normalizedSections = [];
+  const flatFacts = [];
+
+  for (const sec of rawSections) {
+    const sectionTitle = (sec?.sectionTitle || `Pages ${minPage}–${maxPage}`).trim();
+    const connections = Array.isArray(sec?.connections)
+      ? sec.connections.map((c) => String(c || '').trim()).filter(Boolean)
+      : [];
+    const facts = [];
+
+    for (const kf of sec?.keyFacts || []) {
+      const factText = String(kf?.fact || '').trim();
+      const passage = String(kf?.supportingPassage || '').trim();
+      const pageNum = Number(kf?.sourcePage);
+      const safePage = validPageNums.has(pageNum) ? pageNum : minPage;
+      if (factText.length < 10 || passage.length < 8) continue;
+
+      const entry = {
+        sectionTitle,
+        category: String(kf?.category || 'fact').toLowerCase().trim(),
+        fact: factText,
+        sourcePage: safePage,
+        supportingPassage: passage,
+        keywords: Array.isArray(kf?.keywords)
+          ? kf.keywords.map((k) => String(k || '').trim()).filter(Boolean).slice(0, 5)
+          : [],
+      };
+      facts.push(entry);
+      flatFacts.push(entry);
+    }
+
+    normalizedSections.push({
+      sectionTitle,
+      startPage: Number.isInteger(sec?.startPage) && sec.startPage >= minPage ? sec.startPage : minPage,
+      endPage: Number.isInteger(sec?.endPage) && sec.endPage <= maxPage ? sec.endPage : maxPage,
+      connections,
+      keyFacts: facts,
+    });
+  }
+
+  return {
+    sections: normalizedSections,
+    facts: flatFacts,
+    analyzedPages: Array.from(validPageNums).sort((a, b) => a - b),
+    model,
+  };
+}
+
+/**
+ * Generate & deterministically validate a batch of quiz questions for a chunk/index slice using Gemini.
  * Strictly supports only: mcq, match, true_false.
  */
 export async function generateChunkWithGemini({
@@ -253,6 +419,8 @@ export async function generateChunkWithGemini({
   difficulty = 'medium',
   excludeQuestions = [],
   excludeSignatures = [],
+  knowledgeFacts = [],
+  batchNumber = 1,
   model: modelOverride,
 }) {
   const ai = getAiClient();
@@ -274,9 +442,20 @@ export async function generateChunkWithGemini({
 
   const avoidBlock =
     excludeQuestions.length > 0
-      ? `\nDO NOT repeat or closely paraphrase any of these already-generated questions:\n${excludeQuestions
-          .slice(0, 30)
-          .map((q) => `- ${q}`)
+      ? `\nDO NOT repeat, overlap, or paraphrase ANY of these ${Math.min(excludeQuestions.length, 60)} previously generated questions (cover distinct facts/angles instead):\n${excludeQuestions
+          .slice(-60)
+          .map((q) => `- ${String(q).replace(/\s+/g, ' ').slice(0, 140)}`)
+          .join('\n')}\n`
+      : '';
+
+  const knowledgeBlock =
+    Array.isArray(knowledgeFacts) && knowledgeFacts.length > 0
+      ? `\nPRIORITY UNCOVERED KNOWLEDGE INDEX TARGETS FROM THIS DOCUMENT (focus batch #${batchNumber} heavily on these untouched facts, comparisons, tables, and relationships):\n${knowledgeFacts
+          .slice(0, 45)
+          .map(
+            (kf, idx) =>
+              `${idx + 1}. [p.${kf.sourcePage} | ${kf.category}${kf.sectionTitle ? ` | ${kf.sectionTitle}` : ''}] ${kf.fact}`
+          )
           .join('\n')}\n`
       : '';
 
@@ -297,13 +476,13 @@ Core Output Rules:
 7. For "true_false": ALWAYS set "correctAnswer" to strictly "True" or "False".
 8. Set "difficulty" to "${difficulty}".
 9. Keep question stems crisp and free from unnecessary context or lengthy introductions.
-10. If the provided text lacks sufficient material for ${questionCount} distinct questions meeting "${difficulty}" standards, generate FEWER questions rather than creating filler or downgrading difficulty.`;
+10. Target generating ${questionCount} distinct, non-overlapping questions in this batch (#${batchNumber}). Only return fewer if the remaining untouched source material genuinely cannot support more valid questions meeting "${difficulty}" standards.`;
 
-  const userPrompt = `Requested question count (maximum): ${questionCount}
+  const userPrompt = `Batch #${batchNumber} target question count: ${questionCount}
 Target difficulty: ${difficulty}
 Allowed question types (use ONLY these):
 ${typeInstructions}
-${avoidBlock}
+${knowledgeBlock}${avoidBlock}
 SOURCE PDF CONTENT:
 ${formattedPages}`;
 
@@ -317,7 +496,8 @@ ${formattedPages}`;
           systemInstruction,
           responseMimeType: 'application/json',
           responseSchema: GENERATION_SCHEMA,
-          temperature: difficulty === 'very_hard' ? 0.25 : 0.35,
+          temperature: difficulty === 'very_hard' ? 0.3 : 0.4,
+          maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
         },
       })
     );
@@ -333,9 +513,15 @@ ${formattedPages}`;
   try {
     parsed = parseJsonSafe(rawResponse.text);
   } catch {
-    const err = new Error('Gemini returned malformed JSON. Please retry.');
+    const finishReason = rawResponse?.candidates?.[0]?.finishReason;
+    const isTruncated = finishReason === 'MAX_TOKENS';
+    const err = new Error(
+      isTruncated
+        ? 'Gemini output was truncated at token limit. Retrying with a smaller batch.'
+        : 'Gemini returned malformed JSON. Please retry.'
+    );
     err.status = 502;
-    err.code = 'MALFORMED_JSON';
+    err.code = isTruncated ? 'RESPONSE_TRUNCATED' : 'MALFORMED_JSON';
     throw err;
   }
 
@@ -413,6 +599,7 @@ ${diffAuditInstruction}`;
           responseMimeType: 'application/json',
           responseSchema: VERIFICATION_SCHEMA,
           temperature: 0.1,
+          maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
         },
       })
     );
@@ -509,7 +696,7 @@ Rules:
             ],
           },
         ],
-        config: { temperature: 0.1 },
+        config: { temperature: 0.1, maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS },
       })
     );
 

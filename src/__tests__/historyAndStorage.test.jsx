@@ -249,7 +249,7 @@ describe('Section 9A-F: IndexedDB v2, History Immutability, Backup & Edge Cases'
     }
   });
 
-  it('handles large history collections (55 attempts), filters, sorts, retries without overwriting, and persists across remount', async () => {
+  it('handles large history collections (55 attempts), filters, sorts, retries without overwriting, and persists across remount', { timeout: 12000 }, async () => {
     await saveQuiz({
       id: 'quiz_bulk',
       title: 'Bulk History Quiz',
@@ -282,9 +282,12 @@ describe('Section 9A-F: IndexedDB v2, History Immutability, Backup & Edge Cases'
     const user = userEvent.setup();
     const { unmount } = render(<App />);
 
-    await waitFor(() => {
-      expect(screen.getAllByText('55').length).toBeGreaterThanOrEqual(1);
-    });
+    await waitFor(
+      () => {
+        expect(screen.getAllByText('55').length).toBeGreaterThanOrEqual(1);
+      },
+      { timeout: 4000 }
+    );
 
     // Navigate to Quiz History
     await user.click(screen.getByRole('button', { name: /Quiz History/i }));

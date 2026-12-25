@@ -1,6 +1,35 @@
 import { jaccardSimilarity, normalizeForCompare, tokenizeContent } from '../engine/textAnalysis.js';
+import {
+  deleteGenerationSession,
+  getKnowledgeCache,
+  saveGenerationSession,
+  saveKnowledgeCache,
+} from './db.js';
 
 export const ALLOWED_AI_TYPES = ['mcq', 'match', 'true_false'];
+
+const DEFAULT_RETRY_DELAY_MS = import.meta.env?.VITEST ? 15 : 800;
+const MAX_CLIENT_RETRIES = 2;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryableClientError(err) {
+  const code = err?.code || '';
+  const status = err?.status || 0;
+  return (
+    status === 429 ||
+    status === 503 ||
+    status === 504 ||
+    status === 502 ||
+    code === 'RATE_LIMIT' ||
+    code === 'SERVICE_UNAVAILABLE' ||
+    code === 'TIMEOUT' ||
+    code === 'MALFORMED_JSON' ||
+    /network|failed to fetch|timeout|ECONNRESET/i.test(err?.message || '')
+  );
+}
 
 /**
  * Fetch server-side Gemini availability & configured model (never exposes API key).
@@ -20,9 +49,9 @@ export async function fetchAiStatus() {
 }
 
 /**
- * Split extracted PDF pages into manageable chunks preserving page numbers and paragraph boundaries.
+ * Split extracted PDF pages into manageable overlapping chunks preserving page numbers and paragraph boundaries.
  */
-export function buildPageChunks(pages, maxCharsPerChunk = 9500) {
+export function buildPageChunks(pages, maxCharsPerChunk = 10000, overlapPages = 0) {
   const nonEmptyPages = (pages || []).filter((p) => p?.text && p.text.trim().length > 0);
   if (nonEmptyPages.length === 0) return [];
 
@@ -38,7 +67,6 @@ export function buildPageChunks(pages, maxCharsPerChunk = 9500) {
         currentPages = [];
         currentChars = 0;
       }
-      // Split unusually dense single page along paragraph boundaries
       const paragraphs = text.split(/\n{2,}/);
       let part = '';
       for (const para of paragraphs) {
@@ -57,8 +85,10 @@ export function buildPageChunks(pages, maxCharsPerChunk = 9500) {
 
     if (currentChars + text.length > maxCharsPerChunk && currentPages.length > 0) {
       chunks.push(currentPages);
-      currentPages = [];
-      currentChars = 0;
+      const overlap =
+        overlapPages > 0 && currentPages.length > 1 ? currentPages.slice(-overlapPages) : [];
+      currentPages = [...overlap];
+      currentChars = overlap.reduce((sum, p) => sum + p.text.length, 0);
     }
 
     currentPages.push({ pageNumber: page.pageNumber, text });
@@ -72,14 +102,8 @@ export function buildPageChunks(pages, maxCharsPerChunk = 9500) {
   return chunks;
 }
 
-function selectBalancedChunks(allChunks, maxChunks = 6) {
-  if (allChunks.length <= maxChunks) return allChunks;
-  const selected = [];
-  for (let i = 0; i < maxChunks; i++) {
-    const idx = Math.floor((i * (allChunks.length - 1)) / (maxChunks - 1));
-    selected.push(allChunks[idx]);
-  }
-  return selected;
+export function buildOverlappingPageChunks(pages, maxCharsPerChunk = 10000) {
+  return buildPageChunks(pages, maxCharsPerChunk, 1);
 }
 
 async function postApiWithTimeout(payload, timeoutMs = 55000) {
@@ -112,12 +136,144 @@ async function postApiWithTimeout(payload, timeoutMs = 55000) {
   }
 }
 
+async function postWithRetry(payload, { maxRetries = MAX_CLIENT_RETRIES, retryDelayMs = DEFAULT_RETRY_DELAY_MS } = {}) {
+  let lastErr;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await postApiWithTimeout(payload);
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxRetries && isRetryableClientError(err)) {
+        const factor = err?.status === 429 || err?.code === 'RATE_LIMIT' ? 2 : 1;
+        const delay = retryDelayMs * Math.pow(2, attempt) * factor;
+        await sleep(delay);
+        continue;
+      }
+      break;
+    }
+  }
+  throw lastErr;
+}
+
+async function analyzeChunkRecursively(chunkPages, chunkIdx, totalChunks, model, retryOpts) {
+  try {
+    return await postWithRetry(
+      {
+        action: 'analyze_chunk',
+        pages: chunkPages,
+        chunkIndex: chunkIdx + 1,
+        totalChunks,
+        model,
+      },
+      retryOpts
+    );
+  } catch (err) {
+    if (
+      (err?.code === 'TOKEN_LIMIT' || err?.code === 'RESPONSE_TRUNCATED') &&
+      chunkPages.length > 1
+    ) {
+      const mid = Math.ceil(chunkPages.length / 2);
+      const firstHalf = await analyzeChunkRecursively(
+        chunkPages.slice(0, mid),
+        chunkIdx,
+        totalChunks,
+        model,
+        retryOpts
+      );
+      const secondHalf = await analyzeChunkRecursively(
+        chunkPages.slice(mid),
+        chunkIdx,
+        totalChunks,
+        model,
+        retryOpts
+      );
+      return {
+        ok: true,
+        sections: [...(firstHalf.sections || []), ...(secondHalf.sections || [])],
+        facts: [...(firstHalf.facts || []), ...(secondHalf.facts || [])],
+        analyzedPages: Array.from(
+          new Set([...(firstHalf.analyzedPages || []), ...(secondHalf.analyzedPages || [])])
+        ),
+        model: secondHalf.model || firstHalf.model || model,
+      };
+    }
+    throw err;
+  }
+}
+
+function buildCoverageManifest({ totalPages, pageStatuses = [], analyzedPageSet }) {
+  const safeTotal = Math.max(totalPages || 0, pageStatuses.length);
+  const ocrPagesCount = pageStatuses.filter((s) => s.method === 'ocr').length;
+  const visionPagesCount = pageStatuses.filter((s) => s.method === 'gemini_vision').length;
+  const nativePagesCount = pageStatuses.filter((s) => s.method === 'native').length;
+  const failedPages = pageStatuses.filter((s) => s.method === 'failed').map((s) => s.pageNumber);
+  const readablePagesCount = Math.max(0, safeTotal - failedPages.length);
+  const analyzedPagesCount = analyzedPageSet.size;
+  const analysisComplete = safeTotal > 0 && analyzedPagesCount >= readablePagesCount;
+
+  return {
+    totalPages: safeTotal,
+    nativePagesCount,
+    ocrPagesCount,
+    visionPagesCount,
+    failedPagesCount: failedPages.length,
+    failedPages,
+    readablePagesCount,
+    analyzedPagesCount,
+    analysisComplete,
+    coveragePercent: safeTotal > 0 ? Math.min(100, Math.round((analyzedPagesCount / Math.max(1, readablePagesCount)) * 100)) : 0,
+  };
+}
+
+function dedupeKnowledgeFacts(facts = []) {
+  const unique = [];
+  const seen = new Set();
+  for (const kf of facts) {
+    const key = `${kf.sourcePage}:${normalizeForCompare(kf.fact)}`;
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    unique.push(kf);
+  }
+  return unique.sort((a, b) => (a.sourcePage || 1) - (b.sourcePage || 1));
+}
+
+function questionFingerprintTokens(q) {
+  if (q?.type === 'match' && Array.isArray(q.pairs) && q.pairs.length > 0) {
+    return tokenizeContent(q.pairs.map((p) => `${p.left} ${p.right}`).join(' '));
+  }
+  return tokenizeContent(`${q?.question || ''} ${q?.correctAnswer || ''}`);
+}
+
+function pickUncoveredFactsForChunk(knowledgeFacts, chunkPages, collectedQuestions) {
+  if (!Array.isArray(knowledgeFacts) || knowledgeFacts.length === 0) return [];
+  const pageSet = new Set(chunkPages.map((p) => p.pageNumber));
+  const chunkFacts = knowledgeFacts.filter((kf) => pageSet.has(kf.sourcePage));
+  const pool = chunkFacts.length > 0 ? chunkFacts : knowledgeFacts;
+
+  const existingTokens = collectedQuestions.map((q) => tokenizeContent(q.question));
+  const uncovered = pool.filter((kf) => {
+    const kfTokens = tokenizeContent(kf.fact);
+    if (kfTokens.length === 0) return true;
+    return !existingTokens.some((qt) => jaccardSimilarity(qt, kfTokens) > 0.55);
+  });
+
+  return uncovered.length > 0 ? uncovered : pool;
+}
+
 /**
- * Orchestrate chunked Gemini quiz generation + cross-chunk deduplication + independent verification.
+ * Full-document Gemini quiz pipeline:
+ * Stage A -> Page extraction (caller passes pages + pdfMeta)
+ * Stage B -> Overlapping chunk analysis of EVERY readable page
+ * Stage C -> Document-level structured Knowledge Index cached in IndexedDB
+ * Stage D -> Page coverage manifest verification
+ * Iterative Batch Generation -> 5-8 validated & verified questions per batch persisted in IndexedDB until exact count
  */
 export async function generateAiQuizFromPages(pages, options = {}, onProgress = null) {
   const {
     pdfId = null,
+    pdfName = 'Document.pdf',
+    totalPdfPages = null,
+    pageStatuses = [],
     questionCount = 10,
     questionTypes = ALLOWED_AI_TYPES,
     difficulty = 'medium',
@@ -125,6 +281,9 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
     excludeQuestions = [],
     excludeSignatures = [],
     model = undefined,
+    resumeSession = null,
+    retryDelayMs = DEFAULT_RETRY_DELAY_MS,
+    maxRetries = MAX_CLIENT_RETRIES,
   } = options;
 
   const filteredTypes = (questionTypes || []).filter((t) => ALLOWED_AI_TYPES.includes(t));
@@ -132,156 +291,510 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
     throw new Error('Select at least one supported question type (MCQ, Match the Following, or True/False).');
   }
 
-  const allChunks = buildPageChunks(pages);
+  const allChunks = buildOverlappingPageChunks(pages, 10000);
+  const totalPagesCount = totalPdfPages || Math.max(pages?.length || 0, ...pages.map((p) => p.pageNumber || 0), 0);
+
   if (allChunks.length === 0) {
     return {
       questions: [],
+      requestedCount: questionCount,
+      generatedCount: 0,
+      isPartial: true,
+      shortfallReason: 'No extractable or OCR-readable text was found in this PDF.',
       warnings: ['No extractable text found in this PDF.'],
+      coverageManifest: buildCoverageManifest({
+        totalPages: totalPagesCount,
+        pageStatuses,
+        analyzedPageSet: new Set(),
+      }),
       model: model || null,
     };
   }
 
-  // Process all chunks needed up to questionCount (cover entire PDF when high counts are requested)
-  const maxChunksForRequest = questionCount > 30 ? allChunks.length : Math.min(allChunks.length, 8);
-  const chunksToProcess = selectBalancedChunks(allChunks, maxChunksForRequest);
-  const totalChunks = chunksToProcess.length;
+  const retryOpts = { maxRetries, retryDelayMs };
+  const sessionId = resumeSession?.id || `gsess_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
-  let collected = [];
-  const seenSignatures = new Set(excludeSignatures);
-  const seenTokenSets = [];
-  const avoidQuestions = [...excludeQuestions];
-  let activeModel = model || null;
-  let discardedByVerification = 0;
+  let activeModel = resumeSession?.model || model || null;
+  const analyzedPageSet = new Set(resumeSession?.analyzedPages || []);
+  let knowledgeSections = Array.isArray(resumeSession?.knowledgeSections)
+    ? [...resumeSession.knowledgeSections]
+    : [];
+  let knowledgeFacts = Array.isArray(resumeSession?.knowledgeFacts)
+    ? [...resumeSession.knowledgeFacts]
+    : [];
+  let startAnalysisChunkIdx = resumeSession?.analyzedChunksDone || 0;
 
-  for (let i = 0; i < totalChunks; i++) {
-    const chunkPages = chunksToProcess[i];
-    const remainingNeeded = questionCount - collected.length;
-    if (remainingNeeded <= 0) break;
+  // Reuse cached knowledge index for identical PDF word/page signature when starting fresh
+  if (!resumeSession && pdfId) {
+    try {
+      const cached = await getKnowledgeCache(pdfId);
+      const docSignature = `${pages.length}:${pages.reduce((s, p) => s + (p.text?.length || 0), 0)}`;
+      if (cached && cached.docSignature === docSignature && Array.isArray(cached.facts) && cached.facts.length > 0) {
+        knowledgeSections = cached.sections || [];
+        knowledgeFacts = cached.facts;
+        for (const pNum of cached.analyzedPages || []) analyzedPageSet.add(pNum);
+        startAnalysisChunkIdx = allChunks.length;
+      }
+    } catch {
+      // Cache read failure is non-fatal
+    }
+  }
 
-    const remainingChunks = totalChunks - i;
-    const targetForChunk = Math.min(
-      15,
-      Math.max(2, Math.ceil(remainingNeeded / remainingChunks) + (verifyAnswers ? 1 : 0))
-    );
+  const emitProgress = (payload) => {
+    if (typeof onProgress === 'function') {
+      const manifest = buildCoverageManifest({
+        totalPages: totalPagesCount,
+        pageStatuses,
+        analyzedPageSet,
+      });
+      onProgress({
+        sessionId,
+        requestedCount: questionCount,
+        validCount: payload.validCount ?? 0,
+        remainingCount: Math.max(0, questionCount - (payload.validCount ?? 0)),
+        batchNumber: payload.batchNumber ?? 0,
+        currentChunk: payload.currentChunk ?? startAnalysisChunkIdx,
+        totalChunks: allChunks.length,
+        generatedSoFar: payload.validCount ?? 0,
+        knowledgeFactsCount: knowledgeFacts.length,
+        coverageManifest: manifest,
+        ...payload,
+      });
+    }
+  };
+
+  let collected = Array.isArray(resumeSession?.collectedQuestions)
+    ? [...resumeSession.collectedQuestions]
+    : [];
+  const seenSignatures = new Set([...excludeSignatures, ...collected.map((q) => q.factSignature).filter(Boolean)]);
+  const seenTokenSets = collected.map((q) => questionFingerprintTokens(q));
+  const avoidQuestions = [...excludeQuestions, ...collected.map((q) => q.question)];
+
+  // STAGE B & C — Full-document overlapping chunk analysis (every readable chunk)
+  for (let idx = startAnalysisChunkIdx; idx < allChunks.length; idx++) {
+    const chunkPages = allChunks[idx];
+    const pageStart = chunkPages[0].pageNumber;
+    const pageEnd = chunkPages[chunkPages.length - 1].pageNumber;
+    const label = pageStart === pageEnd ? `Page ${pageStart}` : `Pages ${pageStart}–${pageEnd}`;
+
+    emitProgress({
+      phase: 'analyzing',
+      currentChunk: idx + 1,
+      validCount: collected.length,
+      message: `Analyzing full PDF content: section ${idx + 1} of ${allChunks.length} (${label})...`,
+    });
+
+    try {
+      const analysis = await analyzeChunkRecursively(
+        chunkPages,
+        idx,
+        allChunks.length,
+        activeModel || model,
+        retryOpts
+      );
+      activeModel = analysis.model || activeModel;
+
+      if (Array.isArray(analysis.sections)) {
+        knowledgeSections.push(...analysis.sections);
+      }
+      if (Array.isArray(analysis.facts)) {
+        knowledgeFacts = dedupeKnowledgeFacts([...knowledgeFacts, ...analysis.facts]);
+      }
+      for (const p of chunkPages) {
+        analyzedPageSet.add(p.pageNumber);
+      }
+
+      try {
+        await saveGenerationSession({
+          id: sessionId,
+          pdfId,
+          pdfName,
+          requestedCount: questionCount,
+          questionTypes: filteredTypes,
+          difficulty,
+          status: 'analyzing',
+          analyzedChunksDone: idx + 1,
+          totalAnalysisChunks: allChunks.length,
+          analyzedPages: Array.from(analyzedPageSet),
+          knowledgeSections,
+          knowledgeFacts,
+          collectedQuestions: collected,
+          batchNumber: resumeSession?.batchNumber || 0,
+          model: activeModel,
+        });
+      } catch {
+        // Non-fatal session persistence error
+      }
+    } catch (analysisErr) {
+      // Save progress so far before surfacing unrecoverable failure
+      try {
+        await saveGenerationSession({
+          id: sessionId,
+          pdfId,
+          pdfName,
+          requestedCount: questionCount,
+          questionTypes: filteredTypes,
+          difficulty,
+          status: 'paused_error',
+          lastError: analysisErr.message,
+          analyzedChunksDone: idx,
+          totalAnalysisChunks: allChunks.length,
+          analyzedPages: Array.from(analyzedPageSet),
+          knowledgeSections,
+          knowledgeFacts,
+          collectedQuestions: collected,
+          batchNumber: resumeSession?.batchNumber || 0,
+          model: activeModel,
+        });
+      } catch {
+        // Ignore
+      }
+      const wrapped = new Error(
+        `Document analysis interrupted on section ${idx + 1}/${allChunks.length}: ${analysisErr.message}`
+      );
+      wrapped.code = analysisErr.code || 'ANALYSIS_ERROR';
+      wrapped.sessionId = sessionId;
+      throw wrapped;
+    }
+  }
+
+  // Persist Document Knowledge Index cache for future reuse on this PDF
+  if (pdfId && knowledgeFacts.length > 0) {
+    try {
+      const docSignature = `${pages.length}:${pages.reduce((s, p) => s + (p.text?.length || 0), 0)}`;
+      await saveKnowledgeCache(pdfId, {
+        docSignature,
+        sections: knowledgeSections,
+        facts: knowledgeFacts,
+        analyzedPages: Array.from(analyzedPageSet),
+      });
+    } catch {
+      // Non-fatal cache write error
+    }
+  }
+
+  // STAGE D & ITERATIVE EXACT-COUNT BATCH GENERATION
+  const coverageManifest = buildCoverageManifest({
+    totalPages: totalPagesCount,
+    pageStatuses,
+    analyzedPageSet,
+  });
+
+  let batchNumber = resumeSession?.batchNumber || 0;
+  let consecutiveEmptyBatches = 0;
+  let discardedByVerification = resumeSession?.discardedByVerification || 0;
+  const maxBatches = Math.max(12, Math.ceil(questionCount / 3) + allChunks.length * 2);
+  let lastTransientError = null;
+
+  while (collected.length < questionCount && batchNumber < maxBatches) {
+    const remaining = questionCount - collected.length;
+    const chunkIdx = batchNumber % allChunks.length;
+    const chunkPages = allChunks[chunkIdx];
+    const uncoveredFacts = pickUncoveredFactsForChunk(knowledgeFacts, chunkPages, collected);
+
+    // Target 5-10 questions per batch (adaptive smaller batch if remaining <= 4 or after truncation)
+    let batchTarget = remaining >= 5 ? Math.min(8, remaining + 1) : Math.min(6, remaining + 2);
+    batchNumber += 1;
 
     const pageStart = chunkPages[0].pageNumber;
     const pageEnd = chunkPages[chunkPages.length - 1].pageNumber;
-    const pageRangeLabel = pageStart === pageEnd ? `Page ${pageStart}` : `Pages ${pageStart}–${pageEnd}`;
+    const pageLabel = pageStart === pageEnd ? `Page ${pageStart}` : `Pages ${pageStart}–${pageEnd}`;
 
-    if (typeof onProgress === 'function') {
-      onProgress({
-        phase: 'generating',
-        currentChunk: i + 1,
-        totalChunks,
-        generatedSoFar: collected.length,
-        message: `Analyzing section ${i + 1} of ${totalChunks} (${pageRangeLabel}) with Gemini AI...`,
-      });
-    }
-
-    const res = await postApiWithTimeout({
-      action: 'generate_chunk',
-      pages: chunkPages,
-      pdfId,
-      questionCount: targetForChunk,
-      questionTypes: filteredTypes,
-      difficulty,
-      excludeQuestions: avoidQuestions,
-      excludeSignatures: Array.from(seenSignatures),
-      model,
+    emitProgress({
+      phase: 'generating',
+      batchNumber,
+      currentChunk: chunkIdx + 1,
+      validCount: collected.length,
+      message: `Batch #${batchNumber}: generating ${Math.min(batchTarget, remaining)} verified questions from ${pageLabel} (${collected.length}/${questionCount} ready)...`,
     });
 
-    activeModel = res.model || activeModel;
+    let batchRes = null;
+    try {
+      batchRes = await postWithRetry(
+        {
+          action: 'generate_chunk',
+          pages: chunkPages,
+          pdfId,
+          questionCount: batchTarget,
+          questionTypes: filteredTypes,
+          difficulty,
+          batchNumber,
+          knowledgeFacts: uncoveredFacts,
+          excludeQuestions: avoidQuestions,
+          excludeSignatures: Array.from(seenSignatures),
+          model: activeModel || model,
+        },
+        retryOpts
+      );
+    } catch (batchErr) {
+      let effectiveErr = batchErr;
+      // Adaptive smaller batch retry if token limit / response truncation occurred
+      if (
+        (batchErr?.code === 'RESPONSE_TRUNCATED' || batchErr?.code === 'TOKEN_LIMIT') &&
+        batchTarget > 3
+      ) {
+        try {
+          batchTarget = Math.max(3, Math.floor(batchTarget / 2));
+          batchRes = await postWithRetry(
+            {
+              action: 'generate_chunk',
+              pages: chunkPages,
+              pdfId,
+              questionCount: batchTarget,
+              questionTypes: filteredTypes,
+              difficulty,
+              batchNumber,
+              knowledgeFacts: uncoveredFacts.slice(0, 15),
+              excludeQuestions: avoidQuestions.slice(-30),
+              excludeSignatures: Array.from(seenSignatures),
+              model: activeModel || model,
+            },
+            retryOpts
+          );
+        } catch (retryErr) {
+          effectiveErr = retryErr;
+        }
+      }
 
-    for (const q of res.questions || []) {
+      if (!batchRes) {
+        // Persist all already-validated batches so nothing is ever lost!
+        lastTransientError = effectiveErr;
+        try {
+          await saveGenerationSession({
+            id: sessionId,
+            pdfId,
+            pdfName,
+            requestedCount: questionCount,
+            questionTypes: filteredTypes,
+            difficulty,
+            status: collected.length > 0 ? 'partial' : 'paused_error',
+            lastError: effectiveErr.message,
+            analyzedChunksDone: allChunks.length,
+            totalAnalysisChunks: allChunks.length,
+            analyzedPages: Array.from(analyzedPageSet),
+            knowledgeSections,
+            knowledgeFacts,
+            collectedQuestions: collected,
+            batchNumber,
+            discardedByVerification,
+            model: activeModel,
+          });
+        } catch {
+          // Non-fatal
+        }
+
+        // If fatal auth/config error, abort immediately with context
+        if (
+          effectiveErr?.status === 401 ||
+          effectiveErr?.code === 'AUTH_ERROR' ||
+          effectiveErr?.code === 'INVALID_TYPES'
+        ) {
+          const authErr = new Error(effectiveErr.message);
+          authErr.code = effectiveErr.code;
+          authErr.sessionId = sessionId;
+          throw authErr;
+        }
+
+        consecutiveEmptyBatches += 1;
+        // After repeated consecutive batch failures (e.g. persistent quota exhaustion), surface partial set or throw with resume handle
+        if (consecutiveEmptyBatches >= 3) {
+          if (collected.length > 0) {
+            break;
+          }
+          const wrapped = new Error(effectiveErr.message || 'Gemini AI batch generation failed.');
+          wrapped.code = effectiveErr.code || 'BATCH_FAILED';
+          wrapped.sessionId = sessionId;
+          throw wrapped;
+        }
+        continue;
+      }
+    }
+
+    activeModel = batchRes.model || activeModel;
+
+    // Cross-batch local duplicate filtering BEFORE verification
+    const freshCandidates = [];
+    for (const q of batchRes.questions || []) {
       if (!ALLOWED_AI_TYPES.includes(q.type)) continue;
       const sig = q.factSignature || normalizeForCompare(q.question);
       if (seenSignatures.has(sig)) continue;
-      const tokens = tokenizeContent(q.question);
-      if (seenTokenSets.some((existing) => jaccardSimilarity(existing, tokens) > 0.62)) continue;
+      const tokens = questionFingerprintTokens(q);
+      if (seenTokenSets.some((existing) => jaccardSimilarity(existing, tokens) > 0.72)) continue;
 
       seenSignatures.add(sig);
       seenTokenSets.push(tokens);
       avoidQuestions.push(q.question);
-      collected.push({
+      freshCandidates.push({
         ...q,
         pdfId: pdfId || q.pdfId || null,
       });
     }
-  }
 
-  // Cap slightly above target before verification if we over-fetched for buffer
-  let candidates = collected.slice(0, Math.min(collected.length, questionCount + 2));
+    let verifiedBatch = freshCandidates;
 
-  // Independent answer verification pass
-  if (verifyAnswers && candidates.length > 0) {
-    if (typeof onProgress === 'function') {
-      onProgress({
+    if (verifyAnswers && freshCandidates.length > 0) {
+      emitProgress({
         phase: 'verifying',
-        currentChunk: totalChunks,
-        totalChunks,
-        generatedSoFar: candidates.length,
-        message: `Independently verifying ${candidates.length} generated answer(s) against PDF source text...`,
+        batchNumber,
+        currentChunk: chunkIdx + 1,
+        validCount: collected.length,
+        message: `Verifying ${freshCandidates.length} candidate question(s) from Batch #${batchNumber} against PDF evidence...`,
       });
+
+      try {
+        const citedPages = new Set(freshCandidates.map((q) => q.sourcePage));
+        const chunkPageSet = new Set(chunkPages.map((p) => p.pageNumber));
+        const verifyPages = pages.filter((p) => citedPages.has(p.pageNumber) || chunkPageSet.has(p.pageNumber));
+
+        const verifyRes = await postWithRetry(
+          {
+            action: 'verify',
+            questions: freshCandidates,
+            pages: verifyPages.length > 0 ? verifyPages : chunkPages,
+            difficulty,
+            model: activeModel || model,
+          },
+          retryOpts
+        );
+
+        verifiedBatch = verifyRes.verified || [];
+        discardedByVerification += verifyRes.discardedCount || 0;
+      } catch (verifyErr) {
+        // Strict rule: do NOT treat generated answers as verified merely because verification API failed
+        verifiedBatch = [];
+        lastTransientError = verifyErr;
+      }
     }
 
-    try {
-      const citedPages = new Set(candidates.map((q) => q.sourcePage));
-      // Include cited pages plus surrounding processed chunk pages so cross-page synthesis verifies accurately
-      const processedPageSet = new Set(
-        chunksToProcess.flat().map((p) => p.pageNumber)
-      );
-      const relevantPages = pages.filter(
-        (p) => citedPages.has(p.pageNumber) || processedPageSet.has(p.pageNumber)
-      );
-      const verifyRes = await postApiWithTimeout({
-        action: 'verify',
-        questions: candidates,
-        pages: relevantPages.length > 0 ? relevantPages : pages.slice(0, 6),
-        difficulty,
-        model: activeModel || model,
-      });
+    if (verifiedBatch.length > 0) {
+      const needed = questionCount - collected.length;
+      const toKeep = verifiedBatch.slice(0, needed);
+      collected.push(...toKeep);
+      consecutiveEmptyBatches = 0;
 
-      candidates = verifyRes.verified || [];
-      discardedByVerification = verifyRes.discardedCount || 0;
-    } catch (verifyErr) {
-      // Do not silently claim verified if verification request failed
-      candidates = candidates.map((q) => ({
-        ...q,
-        verifiedByAI: false,
-        verificationNote: `Independent verification skipped (${verifyErr.message})`,
-      }));
+      // Persist valid batch immediately
+      try {
+        await saveGenerationSession({
+          id: sessionId,
+          pdfId,
+          pdfName,
+          requestedCount: questionCount,
+          questionTypes: filteredTypes,
+          difficulty,
+          status: collected.length >= questionCount ? 'completed' : 'generating',
+          analyzedChunksDone: allChunks.length,
+          totalAnalysisChunks: allChunks.length,
+          analyzedPages: Array.from(analyzedPageSet),
+          knowledgeSections,
+          knowledgeFacts,
+          collectedQuestions: collected,
+          batchNumber,
+          discardedByVerification,
+          model: activeModel,
+        });
+      } catch {
+        // Non-fatal
+      }
+    } else {
+      consecutiveEmptyBatches += 1;
+    }
+
+    // Stop cleanly if we have exhausted every chunk window multiple full passes with zero new valid questions
+    const exhaustionLimit = Math.max(3, Math.min(6, allChunks.length + 1));
+    if (consecutiveEmptyBatches >= exhaustionLimit) {
+      break;
     }
   }
 
-  const finalQuestions = candidates.slice(0, questionCount).map((q, idx) => ({
+  const finalQuestions = collected.slice(0, questionCount).map((q, idx) => ({
     ...q,
-    id: `ai_q_${idx + 1}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    id: q.id || `ai_q_${idx + 1}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
     number: idx + 1,
   }));
 
+  const isPartial = finalQuestions.length < questionCount;
+  let shortfallReason = null;
+
+  if (isPartial) {
+    if (lastTransientError && consecutiveEmptyBatches >= 3) {
+      shortfallReason = `Generation paused at ${finalQuestions.length}/${questionCount} validated questions due to upstream API limits (${lastTransientError.message}). Your validated progress is saved and can be resumed.`;
+    } else {
+      shortfallReason = `The uploaded PDF (${coverageManifest.analyzedPagesCount} analyzed pages, ${knowledgeFacts.length} indexed study facts) did not contain enough distinct non-overlapping material for ${questionCount} validated "${difficulty}" questions without duplicating or lowering quality.`;
+    }
+  }
+
+  if (!isPartial) {
+    try {
+      await deleteGenerationSession(sessionId);
+    } catch {
+      // Non-fatal cleanup
+    }
+  } else {
+    try {
+      await saveGenerationSession({
+        id: sessionId,
+        pdfId,
+        pdfName,
+        requestedCount: questionCount,
+        questionTypes: filteredTypes,
+        difficulty,
+        status: 'partial',
+        shortfallReason,
+        analyzedChunksDone: allChunks.length,
+        totalAnalysisChunks: allChunks.length,
+        analyzedPages: Array.from(analyzedPageSet),
+        knowledgeSections,
+        knowledgeFacts,
+        collectedQuestions: finalQuestions,
+        batchNumber,
+        discardedByVerification,
+        model: activeModel,
+      });
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  emitProgress({
+    phase: isPartial ? 'partial' : 'completed',
+    batchNumber,
+    currentChunk: allChunks.length,
+    validCount: finalQuestions.length,
+    message: isPartial
+      ? `Validated ${finalQuestions.length} of ${questionCount} requested questions.`
+      : `Completed: all ${finalQuestions.length} requested questions validated.`,
+  });
+
   const warnings = [];
-  if (allChunks.length > chunksToProcess.length) {
+  if (coverageManifest.failedPagesCount > 0) {
     warnings.push(
-      `Large PDF (${allChunks.length} sections): sampled ${chunksToProcess.length} representative sections across the document to respect API rate limits.`
+      `Page coverage notice: ${coverageManifest.failedPagesCount} page(s) (Pages ${coverageManifest.failedPages.join(', ')}) failed extraction or OCR and could not be analyzed.`
     );
   }
   if (discardedByVerification > 0) {
     warnings.push(
-      `${discardedByVerification} candidate question(s) were filtered out during independent answer verification.`
+      `${discardedByVerification} candidate question(s) were rejected during independent verification to protect answer accuracy.`
     );
   }
-  if (finalQuestions.length < questionCount) {
-    warnings.push(
-      `Generated ${finalQuestions.length} verified high-quality question(s) out of ${questionCount} requested.`
-    );
+  if (isPartial && shortfallReason) {
+    warnings.push(shortfallReason);
   }
 
   return {
+    sessionId,
     questions: finalQuestions,
+    requestedCount: questionCount,
+    generatedCount: finalQuestions.length,
+    isPartial,
+    shortfallReason,
     model: activeModel,
     warnings,
-    chunksProcessed: totalChunks,
+    chunksProcessed: allChunks.length,
     totalChunks: allChunks.length,
+    knowledgeFactsCount: knowledgeFacts.length,
+    knowledgeSectionsCount: knowledgeSections.length,
+    coverageManifest,
     discardedByVerification,
+    batchesRun: batchNumber,
   };
 }

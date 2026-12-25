@@ -42,7 +42,7 @@ export default function Sidebar({ activeView, onNavigate, mobileOpen, onCloseMob
             </div>
             <div>
               <div className="text-sm font-bold tracking-tight text-slate-900">QuizForge PDF</div>
-              <div className="text-[11px] font-medium text-slate-500">Rule-Based Exam Builder</div>
+              <div className="text-[11px] font-medium text-slate-500">Gemini AI Exam Builder</div>
             </div>
           </div>
           <button

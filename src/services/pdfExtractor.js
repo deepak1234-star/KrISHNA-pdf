@@ -278,6 +278,7 @@ function linesToStructuredText(lines) {
     return prevMulti || nextMulti;
   });
 
+  const headings = [];
   const blocks = [];
   let current = '';
 
@@ -290,6 +291,11 @@ function linesToStructuredText(lines) {
       }
       blocks.push(line.segments.join(' | '));
       continue;
+    }
+
+    const next = i < lines.length - 1 && !isTableRow[i + 1] ? lines[i + 1] : null;
+    if (isHeadingLike(line.text, line.height, next?.height)) {
+      headings.push(line.text);
     }
 
     const prev = i > 0 && !isTableRow[i - 1] ? lines[i - 1] : null;
@@ -318,10 +324,13 @@ function linesToStructuredText(lines) {
     blocks.push(current.trim());
   }
 
-  return blocks
-    .map((b) => b.replace(/[ \t]+/g, ' ').trim())
-    .filter(Boolean)
-    .join('\n\n');
+  return {
+    text: blocks
+      .map((b) => b.replace(/[ \t]+/g, ' ').trim())
+      .filter(Boolean)
+      .join('\n\n'),
+    headings: Array.from(new Set(headings)),
+  };
 }
 
 async function renderPdfPageToDataUrl(page, scale = 2.0) {
@@ -340,15 +349,33 @@ async function renderPdfPageToDataUrl(page, scale = 2.0) {
   return canvas.toDataURL('image/png');
 }
 
-async function runTesseractOcr(imageDataUrl) {
-  const { createWorker } = await import('tesseract.js');
-  const worker = await createWorker('eng');
+async function detectPageImageCount(page) {
   try {
-    const result = await worker.recognize(imageDataUrl);
-    return (result?.data?.text || '').replace(/\r\n/g, '\n').trim();
-  } finally {
-    await worker.terminate();
+    const opList = await page.getOperatorList();
+    const ops = pdfjsLib.OPS || {};
+    const imageOps = new Set(
+      [ops.paintImageXObject, ops.paintInlineImageXObject, ops.paintImageMaskXObject].filter(
+        (v) => typeof v === 'number'
+      )
+    );
+    let count = 0;
+    for (const fn of opList?.fnArray || []) {
+      if (imageOps.has(fn)) count++;
+    }
+    return count;
+  } catch {
+    return 0;
   }
+}
+
+async function createReusableOcrWorker() {
+  const { createWorker } = await import('tesseract.js');
+  return createWorker('eng');
+}
+
+async function runTesseractWithWorker(worker, imageDataUrl) {
+  const result = await worker.recognize(imageDataUrl);
+  return (result?.data?.text || '').replace(/\r\n/g, '\n').trim();
 }
 
 /**
@@ -394,8 +421,12 @@ export async function extractPdfFromBuffer(
 
   let pdfDoc;
   try {
+    const safeBytes =
+      arrayBuffer instanceof Uint8Array
+        ? new Uint8Array(arrayBuffer)
+        : new Uint8Array(arrayBuffer.slice ? arrayBuffer.slice(0) : arrayBuffer);
     const loadingTask = pdfjsLib.getDocument({
-      data: new Uint8Array(arrayBuffer),
+      data: safeBytes,
       useSystemFonts: true,
       disableFontFace: true,
     });
@@ -414,21 +445,33 @@ export async function extractPdfFromBuffer(
   const pageCount = pdfDoc.numPages;
   const rawPageLines = [];
   const pdfPages = [];
+  const pageImageCounts = [];
+  const nativeReadErrors = [];
 
   for (let pageNum = 1; pageNum <= pageCount; pageNum++) {
-    const page = await pdfDoc.getPage(pageNum);
-    pdfPages.push(page);
-    const viewport = page.getViewport({ scale: 1.0 });
-    const textContent = await page.getTextContent();
-    const lines = reconstructPageLines(textContent.items || [], viewport.width);
-    rawPageLines.push(lines);
+    try {
+      const page = await pdfDoc.getPage(pageNum);
+      pdfPages.push(page);
+      const viewport = page.getViewport({ scale: 1.0 });
+      const textContent = await page.getTextContent();
+      const lines = reconstructPageLines(textContent.items || [], viewport.width);
+      rawPageLines.push(lines);
+      const imgCount = await detectPageImageCount(page);
+      pageImageCounts.push(imgCount);
+      nativeReadErrors.push(null);
+    } catch (pageErr) {
+      pdfPages.push(null);
+      rawPageLines.push([]);
+      pageImageCounts.push(0);
+      nativeReadErrors.push(pageErr?.message || 'Failed to parse PDF page.');
+    }
 
     if (typeof onProgress === 'function') {
       onProgress({
         phase: 'native',
         currentPage: pageNum,
         totalPages: pageCount,
-        message: `Extracting text from page ${pageNum} of ${pageCount}...`,
+        message: `Extracting page ${pageNum} of ${pageCount}...`,
       });
     }
   }
@@ -437,139 +480,196 @@ export async function extractPdfFromBuffer(
   const pages = [];
   const pageStatuses = [];
   const visualPageImages = {};
+  let sharedOcrWorker = null;
 
-  for (let idx = 0; idx < pageCount; idx++) {
-    const pageNumber = idx + 1;
-    let text = linesToStructuredText(cleanedPageLines[idx]);
-    let alphaCount = (text.match(/[a-zA-Z]/g) || []).length;
-
-    if (alphaCount >= 35) {
-      const words = text.split(/\s+/).filter(Boolean);
-      pages.push({ pageNumber, text, method: 'native' });
-      pageStatuses.push({
-        pageNumber,
-        method: 'native',
-        status: 'ok',
-        wordCount: words.length,
-        charCount: text.length,
-        message: 'Native selectable text extracted cleanly.',
-      });
-      continue;
-    }
-
-    // Scanned or image-heavy page: avoid re-processing native pages, handle low-text page
-    let recovered = false;
-    let pageImageUrl = null;
-
-    if (enableOcr || useGeminiVision) {
-      try {
-        pageImageUrl = await renderPdfPageToDataUrl(pdfPages[idx], 2.0);
-      } catch (renderErr) {
-        if (!ocrRunner && !visionRunner) {
-          pageStatuses.push({
-            pageNumber,
-            method: 'failed',
-            status: 'needs_review',
-            wordCount: 0,
-            charCount: 0,
-            message: `Scanned/image page could not be rendered for OCR (${renderErr.message}).`,
-          });
-          pages.push({ pageNumber, text: '', method: 'failed' });
-          continue;
-        }
-      }
-    }
-
-    // Optional Gemini Vision extraction for scanned/visual pages
-    if (useGeminiVision && (pageImageUrl || visionRunner)) {
-      if (typeof onProgress === 'function') {
-        onProgress({
-          phase: 'vision',
-          currentPage: pageNumber,
-          totalPages: pageCount,
-          message: `Analyzing scanned/visual page ${pageNumber} of ${pageCount} with Gemini Vision...`,
-        });
-      }
-      try {
-        const visionText = visionRunner
-          ? await visionRunner(pageImageUrl, pageNumber)
-          : await extractPageWithGeminiVision(pageImageUrl, pageNumber);
-        const vAlpha = (visionText.match(/[a-zA-Z]/g) || []).length;
-        if (vAlpha >= 20) {
-          text = visionText;
-          const words = text.split(/\s+/).filter(Boolean);
-          pages.push({ pageNumber, text, method: 'gemini_vision' });
-          pageStatuses.push({
-            pageNumber,
-            method: 'gemini_vision',
-            status: 'vision_completed',
-            wordCount: words.length,
-            charCount: text.length,
-            message: 'Extracted visual/table/scanned content using Gemini Vision.',
-          });
-          recovered = true;
-        }
-      } catch {
-        // Fall through to Tesseract OCR if Gemini Vision failed
-      }
-    }
-
-    // Tesseract.js OCR fallback
-    if (!recovered && enableOcr && (pageImageUrl || ocrRunner)) {
-      if (typeof onProgress === 'function') {
-        onProgress({
-          phase: 'ocr',
-          currentPage: pageNumber,
-          totalPages: pageCount,
-          message: `Running Tesseract OCR on scanned page ${pageNumber} of ${pageCount}...`,
-        });
-      }
-      try {
-        const ocrText = ocrRunner
-          ? await ocrRunner(pageImageUrl, pageNumber)
-          : await runTesseractOcr(pageImageUrl);
-        const oAlpha = (ocrText.match(/[a-zA-Z]/g) || []).length;
-        if (oAlpha >= 20) {
-          text = ocrText;
-          const words = text.split(/\s+/).filter(Boolean);
-          pages.push({ pageNumber, text, method: 'ocr' });
-          pageStatuses.push({
-            pageNumber,
-            method: 'ocr',
-            status: 'ocr_completed',
-            wordCount: words.length,
-            charCount: text.length,
-            message: 'Scanned page text recovered via Tesseract.js OCR.',
-          });
-          recovered = true;
-        }
-      } catch (ocrErr) {
-        if (pageImageUrl) visualPageImages[pageNumber] = pageImageUrl;
-        pages.push({ pageNumber, text: '', method: 'failed' });
+  try {
+    for (let idx = 0; idx < pageCount; idx++) {
+      const pageNumber = idx + 1;
+      if (nativeReadErrors[idx] || !pdfPages[idx]) {
+        pages.push({ pageNumber, text: '', headings: [], method: 'failed', wordCount: 0 });
         pageStatuses.push({
           pageNumber,
           method: 'failed',
           status: 'failed',
           wordCount: 0,
           charCount: 0,
-          message: `OCR failed on page ${pageNumber}: ${ocrErr?.message || 'Unknown error'}. Manual review required.`,
+          message: `Page ${pageNumber} extraction failed: ${nativeReadErrors[idx] || 'Unreadable page stream'}.`,
         });
         continue;
       }
-    }
 
-    if (!recovered) {
-      if (pageImageUrl) visualPageImages[pageNumber] = pageImageUrl;
-      pages.push({ pageNumber, text: text || '', method: 'failed' });
-      pageStatuses.push({
-        pageNumber,
-        method: 'failed',
-        status: 'needs_review',
-        wordCount: text ? text.split(/\s+/).filter(Boolean).length : 0,
-        charCount: text.length,
-        message:
-          'No readable text recovered. This page may be blank, low-resolution, or diagram-only and requires OCR or manual review.',
-      });
+      const structured = linesToStructuredText(cleanedPageLines[idx]);
+      let text = typeof structured === 'string' ? structured : structured.text;
+      const headings = typeof structured === 'string' ? [] : structured.headings || [];
+      const alphaCount = (text.match(/[a-zA-Z]/g) || []).length;
+      const nativeWordCount = text ? text.split(/\s+/).filter(Boolean).length : 0;
+      const hasEmbeddedImages = pageImageCounts[idx] > 0;
+
+      // Treat a page as cleanly native if it has substantial selectable text and is not merely an image caption
+      const isRichNative =
+        alphaCount >= 35 && (!hasEmbeddedImages || nativeWordCount >= 22 || alphaCount >= 140);
+
+      if (isRichNative) {
+        pages.push({ pageNumber, text, headings, method: 'native', wordCount: nativeWordCount });
+        pageStatuses.push({
+          pageNumber,
+          method: 'native',
+          status: 'ok',
+          wordCount: nativeWordCount,
+          charCount: text.length,
+          hasEmbeddedImages,
+          message: 'Native selectable text extracted cleanly.',
+        });
+        continue;
+      }
+
+      // Scanned or image-heavy page: run Vision / OCR while preserving any native caption text
+      let recovered = false;
+      let pageImageUrl = null;
+
+      if (enableOcr || useGeminiVision) {
+        try {
+          pageImageUrl = await renderPdfPageToDataUrl(pdfPages[idx], 2.0);
+        } catch (renderErr) {
+          if (!ocrRunner && !visionRunner) {
+            const hasPartialNative = alphaCount >= 20;
+            pages.push({
+              pageNumber,
+              text: hasPartialNative ? text : '',
+              headings,
+              method: hasPartialNative ? 'native' : 'failed',
+              wordCount: hasPartialNative ? nativeWordCount : 0,
+            });
+            pageStatuses.push({
+              pageNumber,
+              method: hasPartialNative ? 'native' : 'failed',
+              status: hasPartialNative ? 'ok' : 'needs_review',
+              wordCount: hasPartialNative ? nativeWordCount : 0,
+              charCount: hasPartialNative ? text.length : 0,
+              message: hasPartialNative
+                ? 'Extracted partial text; canvas unavailable for embedded image OCR.'
+                : `Scanned/image page could not be rendered for OCR (${renderErr.message}).`,
+            });
+            continue;
+          }
+        }
+      }
+
+      if (useGeminiVision && (pageImageUrl || visionRunner)) {
+        if (typeof onProgress === 'function') {
+          onProgress({
+            phase: 'vision',
+            currentPage: pageNumber,
+            totalPages: pageCount,
+            message: `Analyzing visual/scanned page ${pageNumber} of ${pageCount} with Gemini Vision...`,
+          });
+        }
+        try {
+          const visionText = visionRunner
+            ? await visionRunner(pageImageUrl, pageNumber)
+            : await extractPageWithGeminiVision(pageImageUrl, pageNumber);
+          const vAlpha = (visionText.match(/[a-zA-Z]/g) || []).length;
+          if (vAlpha >= 20) {
+            const combined = text && !visionText.includes(text) ? `${text}\n\n${visionText}` : visionText;
+            const words = combined.split(/\s+/).filter(Boolean);
+            pages.push({
+              pageNumber,
+              text: combined,
+              headings,
+              method: 'gemini_vision',
+              wordCount: words.length,
+            });
+            pageStatuses.push({
+              pageNumber,
+              method: 'gemini_vision',
+              status: 'vision_completed',
+              wordCount: words.length,
+              charCount: combined.length,
+              message: 'Extracted visual/table/scanned content using Gemini Vision.',
+            });
+            recovered = true;
+          }
+        } catch {
+          // Fall through to Tesseract OCR
+        }
+      }
+
+      if (!recovered && enableOcr && (pageImageUrl || ocrRunner)) {
+        if (typeof onProgress === 'function') {
+          onProgress({
+            phase: 'ocr',
+            currentPage: pageNumber,
+            totalPages: pageCount,
+            message: `Running Tesseract OCR on scanned page ${pageNumber} of ${pageCount}...`,
+          });
+        }
+        try {
+          let ocrText = '';
+          if (ocrRunner) {
+            ocrText = await ocrRunner(pageImageUrl, pageNumber);
+          } else {
+            if (!sharedOcrWorker) {
+              sharedOcrWorker = await createReusableOcrWorker();
+            }
+            ocrText = await runTesseractWithWorker(sharedOcrWorker, pageImageUrl);
+          }
+          const oAlpha = (ocrText.match(/[a-zA-Z]/g) || []).length;
+          if (oAlpha >= 20) {
+            const combined = text && !ocrText.includes(text) ? `${text}\n\n${ocrText}` : ocrText;
+            const words = combined.split(/\s+/).filter(Boolean);
+            pages.push({
+              pageNumber,
+              text: combined,
+              headings,
+              method: 'ocr',
+              wordCount: words.length,
+            });
+            pageStatuses.push({
+              pageNumber,
+              method: 'ocr',
+              status: 'ocr_completed',
+              wordCount: words.length,
+              charCount: combined.length,
+              message: 'Scanned page text recovered via Tesseract.js OCR.',
+            });
+            recovered = true;
+          }
+        } catch (ocrErr) {
+          if (pageImageUrl) visualPageImages[pageNumber] = pageImageUrl;
+          pages.push({ pageNumber, text: '', headings: [], method: 'failed', wordCount: 0 });
+          pageStatuses.push({
+            pageNumber,
+            method: 'failed',
+            status: 'failed',
+            wordCount: 0,
+            charCount: 0,
+            message: `OCR failed on page ${pageNumber}: ${ocrErr?.message || 'Unknown error'}. Manual review required.`,
+          });
+          continue;
+        }
+      }
+
+      if (!recovered) {
+        if (pageImageUrl) visualPageImages[pageNumber] = pageImageUrl;
+        pages.push({ pageNumber, text: text || '', headings, method: 'failed', wordCount: nativeWordCount });
+        pageStatuses.push({
+          pageNumber,
+          method: 'failed',
+          status: 'needs_review',
+          wordCount: nativeWordCount,
+          charCount: text.length,
+          message:
+            'No readable text recovered. This page may be blank, low-resolution, or diagram-only and requires OCR or manual review.',
+        });
+      }
+    }
+  } finally {
+    if (sharedOcrWorker) {
+      try {
+        await sharedOcrWorker.terminate();
+      } catch {
+        // Ignore cleanup failure
+      }
     }
   }
 
@@ -585,12 +685,24 @@ export async function extractPdfFromBuffer(
     .filter((w) => w.length > 0);
   const wordCount = fullText.trim() ? words.length : 0;
 
-  const processedPagesCount = pageStatuses.filter(
-    (s) => s.status === 'ok' || s.status === 'ocr_completed' || s.status === 'vision_completed'
-  ).length;
+  const nativePagesCount = pageStatuses.filter((s) => s.method === 'native').length;
+  const ocrPagesCount = pageStatuses.filter((s) => s.method === 'ocr').length;
+  const visionPagesCount = pageStatuses.filter((s) => s.method === 'gemini_vision').length;
+  const processedPagesCount = nativePagesCount + ocrPagesCount + visionPagesCount;
   const failedPagesCount = pageStatuses.length - processedPagesCount;
 
   const isScanned = processedPagesCount === 0 && alphaChars < 35;
+
+  const manifest = {
+    totalPages: pageCount,
+    nativePagesCount,
+    ocrPagesCount,
+    visionPagesCount,
+    processedPagesCount,
+    failedPagesCount,
+    coveragePercent: pageCount > 0 ? Math.round((processedPagesCount / pageCount) * 100) : 0,
+    incompletePages: pageStatuses.filter((s) => s.method === 'failed').map((s) => s.pageNumber),
+  };
 
   return {
     name: fileName,
@@ -599,6 +711,10 @@ export async function extractPdfFromBuffer(
     pageStatuses,
     processedPagesCount,
     failedPagesCount,
+    nativePagesCount,
+    ocrPagesCount,
+    visionPagesCount,
+    manifest,
     visualPageImages,
     fullText,
     wordCount,

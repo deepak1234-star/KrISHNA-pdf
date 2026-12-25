@@ -156,7 +156,7 @@ describe('Full App UI Flow Integration (Gemini-Only, 3 Types)', () => {
     cleanup();
   });
 
-  it('shows strictly 3 question types, previews page status, generates via Gemini, completes exam, and handles API errors without rule fallback', async () => {
+  it('shows strictly 3 question types, previews page status, generates via Gemini, completes exam, and handles API errors without rule fallback', { timeout: 12000 }, async () => {
     const user = userEvent.setup();
     const origFetch = globalThis.fetch;
 
@@ -216,6 +216,43 @@ describe('Full App UI Flow Integration (Gemini-Only, 3 Types)', () => {
       }
       if (String(url).includes('/api/generate-quiz')) {
         const body = JSON.parse(init.body);
+        if (body.action === 'analyze_chunk') {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              model: 'gemini-3.5-flash',
+              analyzedPages: body.pages.map((p) => p.pageNumber),
+              sections: [
+                {
+                  sectionTitle: 'Biology & Capitals',
+                  startPage: 1,
+                  endPage: 2,
+                  connections: [],
+                  keyFacts: [],
+                },
+              ],
+              facts: [
+                {
+                  sectionTitle: 'Biology & Capitals',
+                  category: 'fact',
+                  fact: 'Alexander Fleming discovered penicillin in 1928 at St. Mary Hospital.',
+                  sourcePage: 1,
+                  supportingPassage: 'Alexander Fleming discovered penicillin in 1928 at St. Mary Hospital.',
+                  keywords: ['Fleming', 'penicillin'],
+                },
+                {
+                  sectionTitle: 'Biology & Capitals',
+                  category: 'fact',
+                  fact: 'Nitrogen accounts for 78% of Earth atmosphere by volume.',
+                  sourcePage: 2,
+                  supportingPassage: 'Nitrogen accounts for 78% of the Earth atmosphere by volume.',
+                  keywords: ['Nitrogen', '78%'],
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
         if (body.action === 'verify') {
           return new Response(
             JSON.stringify({
@@ -266,9 +303,12 @@ describe('Full App UI Flow Integration (Gemini-Only, 3 Types)', () => {
 
       await user.click(screen.getByRole('button', { name: /^Generate Quiz$/i }));
 
-      await waitFor(() => {
-        expect(screen.getByRole('button', { name: /Start Exam Quiz/i })).toBeInTheDocument();
-      });
+      await waitFor(
+        () => {
+          expect(screen.getByRole('button', { name: /Start Exam Quiz/i })).toBeInTheDocument();
+        },
+        { timeout: 4000 }
+      );
       expect(screen.getByText(/Generated via gemini-3.5-flash/i)).toBeInTheDocument();
 
       // Start Exam Quiz
