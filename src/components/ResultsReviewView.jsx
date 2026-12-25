@@ -8,16 +8,24 @@ import {
   Target,
   XCircle,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { QUESTION_TYPE_LABELS, formatDate, formatDuration } from '../utils/formatters.js';
 
 export default function ResultsReviewView({
   attempt,
+  initialFocus = 'summary',
   onRetryIncorrect,
   onRetakeQuiz,
   onBackToHistory,
 }) {
   const [filter, setFilter] = useState('all');
+  const reviewRef = useRef(null);
+
+  useEffect(() => {
+    if (initialFocus === 'review' && reviewRef.current && typeof reviewRef.current.scrollIntoView === 'function') {
+      reviewRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, [initialFocus, attempt?.id]);
 
   if (!attempt) return null;
 
@@ -104,7 +112,7 @@ export default function ResultsReviewView({
       </div>
 
       {/* Filter Tabs */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div ref={reviewRef} className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="text-base font-bold text-slate-900">Detailed Answer Review</h2>
         <div className="flex flex-wrap gap-1.5">
           {[

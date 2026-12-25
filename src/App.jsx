@@ -1,6 +1,7 @@
-import { Menu, ShieldCheck, Sparkles } from 'lucide-react';
+import { AlertTriangle, Menu, ShieldCheck, Sparkles, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import AnalyticsView from './components/AnalyticsView.jsx';
+import BackupImportModal from './components/BackupModal.jsx';
 import DashboardView from './components/DashboardView.jsx';
 import MyQuizzesView from './components/MyQuizzesView.jsx';
 import PdfLibraryView from './components/PdfLibraryView.jsx';
@@ -14,6 +15,7 @@ import { generateQuizFromPages } from './engine/questionGenerator.js';
 import { extractKnowledgeBase } from './engine/textAnalysis.js';
 import { fetchAiStatus, generateAiQuizFromPages } from './services/aiQuizClient.js';
 import {
+  clearAllAttempts,
   deleteAttempt,
   deletePdf,
   deleteQuiz,
@@ -23,6 +25,7 @@ import {
   getAllPdfs,
   getAllQuizzes,
   importBackupData,
+  inspectBackupPayload,
   saveAttempt,
   savePdf,
   saveQuiz,
@@ -55,7 +58,9 @@ export default function App() {
   const [aiProgress, setAiProgress] = useState(null);
 
   const [activeRunner, setActiveRunner] = useState(null); // { quiz, mode }
-  const [reviewAttempt, setReviewAttempt] = useState(null);
+  const [reviewState, setReviewState] = useState(null); // { attempt, focus }
+  const [storageError, setStorageError] = useState('');
+  const [pendingImport, setPendingImport] = useState(null);
   const [toast, setToast] = useState(null);
 
   const showToast = (message) => {
@@ -92,6 +97,7 @@ export default function App() {
       })
       .catch((err) => {
         console.error('Failed to initialize app:', err);
+        setStorageError(err?.message || 'Unable to access local IndexedDB storage.');
       })
       .finally(() => {
         if (active) setLoadingDb(false);
@@ -365,7 +371,7 @@ export default function App() {
   };
 
   const handleStartQuiz = (quiz, mode = 'exam') => {
-    setReviewAttempt(null);
+    setReviewState(null);
     setActiveRunner({ quiz, mode });
   };
 
@@ -374,21 +380,54 @@ export default function App() {
     const { quiz, mode } = activeRunner;
     const graded = gradeQuizAttempt(quiz.questions, answers, timeTakenSeconds);
 
-    const attemptRecord = await saveAttempt({
-      quizId: quiz.id,
-      quizTitle: quiz.title,
-      pdfId: quiz.pdfId,
-      pdfName: quiz.pdfName,
-      mode,
-      answers,
-      flaggedIds,
-      ...graded,
-    });
+    try {
+      const attemptRecord = await saveAttempt({
+        quizId: quiz.id,
+        quizTitle: quiz.title,
+        pdfId: quiz.pdfId,
+        pdfName: quiz.pdfName,
+        mode,
+        answers,
+        flaggedIds,
+        questionsSnapshot: quiz.questions,
+        ...graded,
+      });
 
-    setAttempts((prev) => [attemptRecord, ...prev]);
-    setActiveRunner(null);
-    setReviewAttempt(attemptRecord);
-    setActiveView('history');
+      setAttempts((prev) => [attemptRecord, ...prev]);
+      setActiveRunner(null);
+      setReviewState({ attempt: attemptRecord, focus: 'summary' });
+      setActiveView('history');
+    } catch (err) {
+      setStorageError(err?.message || 'Failed to save quiz attempt to IndexedDB.');
+    }
+  };
+
+  const rebuildQuestionsFromAttempt = (attempt) => {
+    if (Array.isArray(attempt.questionsSnapshot) && attempt.questionsSnapshot.length > 0) {
+      return attempt.questionsSnapshot;
+    }
+    const originalQuiz = quizzes.find((q) => q.id === attempt.quizId);
+    if (originalQuiz && Array.isArray(originalQuiz.questions) && originalQuiz.questions.length > 0) {
+      return originalQuiz.questions;
+    }
+    return (attempt.questionResults || []).map((r, idx) => ({
+      id: r.questionId || generateId('q'),
+      number: idx + 1,
+      type: r.type,
+      category: r.category,
+      difficulty: r.difficulty,
+      question: r.question,
+      assertion: r.assertion || undefined,
+      reason: r.reason || undefined,
+      options: r.options || (r.type === 'true_false' ? ['True', 'False'] : undefined),
+      pairs: r.pairs,
+      rightOptions: r.pairs ? r.pairs.map((p) => p.right).sort() : undefined,
+      correctAnswer: r.correctAnswer,
+      explanation: r.explanation,
+      sourcePage: r.sourcePage,
+      sourceExcerpt: r.sourceExcerpt,
+      verifiedByAI: Boolean(r.verifiedByAI),
+    }));
   };
 
   const handleRetryIncorrect = (attempt) => {
@@ -398,37 +437,10 @@ export default function App() {
         .map((r) => r.questionId)
     );
 
-    const originalQuiz = quizzes.find((q) => q.id === attempt.quizId);
-    let retryQuestions = [];
-
-    if (originalQuiz) {
-      retryQuestions = originalQuiz.questions.filter((q) => wrongIds.has(q.id));
-    }
-
-    if (retryQuestions.length === 0) {
-      retryQuestions = (attempt.questionResults || [])
-        .filter((r) => r.status !== 'correct')
-        .map((r, idx) => ({
-          id: r.questionId || generateId('q'),
-          number: idx + 1,
-          type: r.type,
-          category: r.category,
-          difficulty: r.difficulty,
-          question: r.question,
-          assertion: r.assertion || undefined,
-          reason: r.reason || undefined,
-          options: r.options || (r.type === 'true_false' ? ['True', 'False'] : undefined),
-          pairs: r.pairs,
-          rightOptions: r.pairs ? r.pairs.map((p) => p.right).sort() : undefined,
-          correctAnswer: r.correctAnswer,
-          explanation: r.explanation,
-          sourcePage: r.sourcePage,
-          sourceExcerpt: r.sourceExcerpt,
-          verifiedByAI: Boolean(r.verifiedByAI),
-        }));
-    } else {
-      retryQuestions = retryQuestions.map((q, idx) => ({ ...q, number: idx + 1 }));
-    }
+    const sourceQuestions = rebuildQuestionsFromAttempt(attempt);
+    const retryQuestions = sourceQuestions
+      .filter((q) => wrongIds.has(q.id))
+      .map((q, idx) => ({ ...q, number: idx + 1 }));
 
     if (retryQuestions.length === 0) {
       showToast('No incorrect or unattempted questions to retry.');
@@ -447,56 +459,56 @@ export default function App() {
   };
 
   const handleRetakeFullQuiz = (attempt) => {
-    const found = quizzes.find((q) => q.id === attempt.quizId);
-    if (found) {
-      handleStartQuiz(found, attempt.mode || 'exam');
-    } else {
-      const rebuiltQuestions = (attempt.questionResults || []).map((r, idx) => ({
-        id: r.questionId || generateId('q'),
-        number: idx + 1,
-        type: r.type,
-        category: r.category,
-        difficulty: r.difficulty,
-        question: r.question,
-        assertion: r.assertion || undefined,
-        reason: r.reason || undefined,
-        options: r.options || (r.type === 'true_false' ? ['True', 'False'] : undefined),
-        pairs: r.pairs,
-        rightOptions: r.pairs ? r.pairs.map((p) => p.right).sort() : undefined,
-        correctAnswer: r.correctAnswer,
-        explanation: r.explanation,
-        sourcePage: r.sourcePage,
-        sourceExcerpt: r.sourceExcerpt,
-        verifiedByAI: Boolean(r.verifiedByAI),
-      }));
-      handleStartQuiz(
-        {
-          id: attempt.quizId,
-          title: attempt.quizTitle,
-          pdfId: attempt.pdfId,
-          pdfName: attempt.pdfName,
-          questions: rebuiltQuestions,
-        },
-        attempt.mode || 'exam'
-      );
-    }
+    const sourceQuestions = rebuildQuestionsFromAttempt(attempt).map((q, idx) => ({
+      ...q,
+      number: idx + 1,
+    }));
+    handleStartQuiz(
+      {
+        id: attempt.quizId,
+        title: attempt.quizTitle,
+        pdfId: attempt.pdfId,
+        pdfName: attempt.pdfName,
+        questions: sourceQuestions,
+      },
+      attempt.mode || 'exam'
+    );
   };
 
   const handleDeleteAttempt = async (id) => {
-    await deleteAttempt(id);
-    setAttempts((prev) => prev.filter((a) => a.id !== id));
-    if (reviewAttempt?.id === id) setReviewAttempt(null);
-    showToast('Attempt deleted from history.');
+    try {
+      await deleteAttempt(id);
+      setAttempts((prev) => prev.filter((a) => a.id !== id));
+      if (reviewState?.attempt?.id === id) setReviewState(null);
+      showToast('Attempt deleted from history.');
+    } catch (err) {
+      setStorageError(err?.message || 'Failed to delete attempt.');
+    }
+  };
+
+  const handleClearAllHistory = async () => {
+    try {
+      await clearAllAttempts();
+      setAttempts([]);
+      setReviewState(null);
+      showToast('Cleared all quiz history. Saved PDFs and quizzes were preserved.');
+    } catch (err) {
+      setStorageError(err?.message || 'Failed to clear quiz history.');
+    }
   };
 
   const handleExportBackup = async () => {
-    const data = await exportBackupData();
-    const dateTag = new Date().toISOString().slice(0, 10);
-    downloadJsonFile(data, `quizforge-backup-${dateTag}.json`);
-    showToast('Exported JSON backup.');
+    try {
+      const data = await exportBackupData();
+      const dateTag = new Date().toISOString().slice(0, 10);
+      downloadJsonFile(data, `quizforge-backup-${dateTag}.json`);
+      showToast('Exported JSON backup.');
+    } catch (err) {
+      setStorageError(err?.message || 'Failed to export backup.');
+    }
   };
 
-  const handleImportBackup = async (file) => {
+  const handleRequestImportBackup = async (file) => {
     const text = await file.text();
     let parsed;
     try {
@@ -504,15 +516,39 @@ export default function App() {
     } catch {
       throw new Error('Selected file is not valid JSON.');
     }
-    const summary = await importBackupData(parsed, 'merge');
+    const preview = await inspectBackupPayload(parsed);
+
+    return new Promise((resolve, reject) => {
+      setPendingImport({
+        payload: parsed,
+        preview,
+        fileName: file.name,
+        resolve,
+        reject,
+      });
+    });
+  };
+
+  const handleConfirmImportModal = async (mode) => {
+    if (!pendingImport) return;
+    const { payload, resolve } = pendingImport;
+    const summary = await importBackupData(payload, mode);
     await refreshFromDb();
+    setPendingImport(null);
     showToast('Backup restored successfully.');
-    return summary;
+    resolve(summary);
+  };
+
+  const handleCancelImportModal = () => {
+    if (pendingImport) {
+      pendingImport.resolve(null);
+      setPendingImport(null);
+    }
   };
 
   const navigate = (viewId) => {
     setActiveRunner(null);
-    setReviewAttempt(null);
+    setReviewState(null);
     setActiveView(viewId);
   };
 
@@ -562,6 +598,26 @@ export default function App() {
 
         {/* Main Content */}
         <main className="mx-auto w-full max-w-6xl flex-1 p-4 sm:p-6">
+          {storageError && (
+            <div className="mb-4 flex items-start justify-between gap-3 rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-xs text-rose-900">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
+                <div>
+                  <span className="font-semibold">Local Storage Notice: </span>
+                  <span>{storageError}</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setStorageError('')}
+                className="rounded p-1 text-rose-700 hover:bg-rose-100"
+                aria-label="Dismiss storage error"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
           {loadingDb ? (
             <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
               Loading your local study library...
@@ -573,13 +629,14 @@ export default function App() {
               onSubmit={handleSubmitQuiz}
               onCancel={() => setActiveRunner(null)}
             />
-          ) : reviewAttempt ? (
+          ) : reviewState ? (
             <ResultsReviewView
-              attempt={reviewAttempt}
+              attempt={reviewState.attempt}
+              initialFocus={reviewState.focus}
               onRetryIncorrect={handleRetryIncorrect}
               onRetakeQuiz={handleRetakeFullQuiz}
               onBackToHistory={() => {
-                setReviewAttempt(null);
+                setReviewState(null);
                 setActiveView('history');
               }}
             />
@@ -594,9 +651,9 @@ export default function App() {
                 setSelectedPdfId(pdfId);
                 setActiveView('generator');
               }}
-              onViewAttempt={(att) => setReviewAttempt(att)}
+              onViewAttempt={(att) => setReviewState({ attempt: att, focus: 'summary' })}
               onExportBackup={handleExportBackup}
-              onImportBackup={handleImportBackup}
+              onImportBackup={handleRequestImportBackup}
             />
           ) : activeView === 'library' ? (
             <PdfLibraryView
@@ -636,15 +693,28 @@ export default function App() {
           ) : activeView === 'history' ? (
             <QuizHistoryView
               attempts={attempts}
-              onViewAttempt={(att) => setReviewAttempt(att)}
+              onViewAttempt={(att, focus = 'summary') => setReviewState({ attempt: att, focus })}
               onRetryIncorrect={handleRetryIncorrect}
+              onRetakeQuiz={handleRetakeFullQuiz}
               onDeleteAttempt={handleDeleteAttempt}
+              onClearAllHistory={handleClearAllHistory}
+              onExportBackup={handleExportBackup}
+              onRequestImportBackup={handleRequestImportBackup}
             />
           ) : (
             <AnalyticsView attempts={attempts} />
           )}
         </main>
       </div>
+
+      {pendingImport && (
+        <BackupImportModal
+          preview={pendingImport.preview}
+          fileName={pendingImport.fileName}
+          onConfirm={handleConfirmImportModal}
+          onCancel={handleCancelImportModal}
+        />
+      )}
 
       {/* Simple Toast Notification */}
       {toast && (

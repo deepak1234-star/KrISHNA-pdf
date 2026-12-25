@@ -33,12 +33,17 @@ export default function DashboardView({
   const handleImportFile = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setBackupMsg(null);
     try {
       const summary = await onImportBackup(file);
-      setBackupMsg({
-        type: 'success',
-        text: `Imported ${summary.pdfsImported} PDF(s), ${summary.quizzesImported} quiz(zes), and ${summary.attemptsImported} attempt(s).`,
-      });
+      if (summary) {
+        setBackupMsg({
+          type: 'success',
+          text: `Imported ${summary.pdfsImported} PDF(s), ${summary.quizzesImported} quiz(zes), and ${summary.attemptsImported} attempt(s)${
+            summary.skippedDuplicates > 0 ? ` (${summary.skippedDuplicates} duplicate(s) skipped)` : ''
+          }.`,
+        });
+      }
     } catch (err) {
       setBackupMsg({ type: 'error', text: err.message || 'Failed to import backup.' });
     } finally {
