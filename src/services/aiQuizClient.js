@@ -133,8 +133,9 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
     };
   }
 
-  // Keep requests bounded while covering start/middle/end of very large PDFs
-  const chunksToProcess = selectBalancedChunks(allChunks, 6);
+  // Process all chunks needed up to questionCount (cover entire PDF when high counts are requested)
+  const maxChunksForRequest = questionCount > 30 ? allChunks.length : Math.min(allChunks.length, 8);
+  const chunksToProcess = selectBalancedChunks(allChunks, maxChunksForRequest);
   const totalChunks = chunksToProcess.length;
 
   let collected = [];
@@ -151,7 +152,7 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
 
     const remainingChunks = totalChunks - i;
     const targetForChunk = Math.min(
-      12,
+      15,
       Math.max(2, Math.ceil(remainingNeeded / remainingChunks) + (verifyAnswers ? 1 : 0))
     );
 
@@ -212,11 +213,18 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
 
     try {
       const citedPages = new Set(candidates.map((q) => q.sourcePage));
-      const relevantPages = pages.filter((p) => citedPages.has(p.pageNumber));
+      // Include cited pages plus surrounding processed chunk pages so cross-page synthesis verifies accurately
+      const processedPageSet = new Set(
+        chunksToProcess.flat().map((p) => p.pageNumber)
+      );
+      const relevantPages = pages.filter(
+        (p) => citedPages.has(p.pageNumber) || processedPageSet.has(p.pageNumber)
+      );
       const verifyRes = await postApiWithTimeout({
         action: 'verify',
         questions: candidates,
         pages: relevantPages.length > 0 ? relevantPages : pages.slice(0, 6),
+        difficulty,
         model: activeModel || model,
       });
 

@@ -24,6 +24,14 @@ export const DIFFICULTY_STYLES = {
   easy: 'bg-emerald-50 text-emerald-700 border-emerald-200',
   medium: 'bg-amber-50 text-amber-700 border-amber-200',
   hard: 'bg-rose-50 text-rose-700 border-rose-200',
+  very_hard: 'bg-purple-50 text-purple-800 border-purple-300',
+};
+
+export const DIFFICULTY_LABELS = {
+  easy: 'Easy',
+  medium: 'Medium',
+  hard: 'Hard',
+  very_hard: 'Very Hard',
 };
 
 export function formatBytes(bytes) {
@@ -36,8 +44,12 @@ export function formatBytes(bytes) {
 
 export function formatDuration(totalSeconds) {
   const secs = Math.max(0, Math.round(totalSeconds || 0));
-  const mins = Math.floor(secs / 60);
+  const hrs = Math.floor(secs / 3600);
+  const mins = Math.floor((secs % 3600) / 60);
   const rem = secs % 60;
+  if (hrs > 0) {
+    return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+  }
   return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
 }
 

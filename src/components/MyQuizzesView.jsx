@@ -1,6 +1,7 @@
 import { BookOpen, Play, RefreshCw, Search, Sparkles, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import {
+  DIFFICULTY_LABELS,
   DIFFICULTY_STYLES,
   QUESTION_TYPE_SHORT,
   formatDate,
@@ -90,11 +91,11 @@ export default function MyQuizzesView({
                   <div className="flex items-start justify-between gap-2">
                     <h3 className="text-base font-semibold text-slate-900">{quiz.title}</h3>
                     <span
-                      className={`shrink-0 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold capitalize ${
+                      className={`shrink-0 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
                         DIFFICULTY_STYLES[diff] || DIFFICULTY_STYLES.medium
                       }`}
                     >
-                      {diff}
+                      {DIFFICULTY_LABELS[diff] || diff}
                     </span>
                   </div>
                   <p className="mt-1 text-xs text-slate-500">

@@ -31,6 +31,12 @@ import {
   saveQuiz,
 } from './services/db.js';
 import { extractPdfFromFile } from './services/pdfExtractor.js';
+import {
+  clearActiveSession,
+  createActiveSession,
+  loadActiveSession,
+  saveActiveSession,
+} from './utils/examSession.js';
 import { downloadJsonFile } from './utils/formatters.js';
 
 const RULE_ONLY_TYPES = new Set(['mcq', 'fill_blank', 'true_false', 'direct', 'match']);
@@ -57,7 +63,7 @@ export default function App() {
   const [aiGenerating, setAiGenerating] = useState(false);
   const [aiProgress, setAiProgress] = useState(null);
 
-  const [activeRunner, setActiveRunner] = useState(null); // { quiz, mode }
+  const [activeRunner, setActiveRunner] = useState(() => loadActiveSession()); // active exam/practice session
   const [reviewState, setReviewState] = useState(null); // { attempt, focus }
   const [storageError, setStorageError] = useState('');
   const [pendingImport, setPendingImport] = useState(null);
@@ -176,6 +182,7 @@ export default function App() {
     pdf,
     title,
     questionCount,
+    timeLimitMinutes = null,
     questionTypes,
     difficulty,
     excludeSignatures = [],
@@ -208,6 +215,7 @@ export default function App() {
       pdfName: pdf.name,
       config: {
         questionCount,
+        timeLimitMinutes,
         questionTypes: effectiveTypes,
         difficulty,
         engineMode: 'rule',
@@ -224,6 +232,7 @@ export default function App() {
     pdf,
     title,
     questionCount,
+    timeLimitMinutes = null,
     questionTypes,
     difficulty,
     engineMode = 'rule',
@@ -237,6 +246,7 @@ export default function App() {
         pdf,
         title,
         questionCount,
+        timeLimitMinutes,
         questionTypes,
         difficulty,
         excludeSignatures,
@@ -273,6 +283,7 @@ export default function App() {
             pdf,
             title,
             questionCount,
+            timeLimitMinutes,
             questionTypes,
             difficulty,
             excludeSignatures,
@@ -288,6 +299,7 @@ export default function App() {
         pdfName: pdf.name,
         config: {
           questionCount,
+          timeLimitMinutes,
           questionTypes,
           difficulty,
           engineMode: 'ai',
@@ -370,14 +382,27 @@ export default function App() {
     showToast('Quiz deleted.');
   };
 
-  const handleStartQuiz = (quiz, mode = 'exam') => {
+  const handleStartQuiz = (quiz, mode = 'exam', explicitTimeLimit = undefined) => {
     setReviewState(null);
-    setActiveRunner({ quiz, mode });
+    const resolvedTimeLimit =
+      mode === 'practice'
+        ? null
+        : explicitTimeLimit !== undefined
+        ? explicitTimeLimit
+        : quiz.config?.timeLimitMinutes ?? null;
+    const session = createActiveSession({
+      quiz,
+      mode,
+      timeLimitMinutes: resolvedTimeLimit,
+    });
+    saveActiveSession(session);
+    setActiveRunner(session);
   };
 
-  const handleSubmitQuiz = async ({ answers, flaggedIds, timeTakenSeconds }) => {
+  const handleSubmitQuiz = async ({ answers, flaggedIds, timeTakenSeconds, timedOut = false }) => {
     if (!activeRunner) return;
-    const { quiz, mode } = activeRunner;
+    const { quiz, mode, timeLimitMinutes = null } = activeRunner;
+    clearActiveSession();
     const graded = gradeQuizAttempt(quiz.questions, answers, timeTakenSeconds);
 
     try {
@@ -387,6 +412,8 @@ export default function App() {
         pdfId: quiz.pdfId,
         pdfName: quiz.pdfName,
         mode,
+        timeLimitMinutes,
+        timedOut,
         answers,
         flaggedIds,
         questionsSnapshot: quiz.questions,
@@ -397,6 +424,9 @@ export default function App() {
       setActiveRunner(null);
       setReviewState({ attempt: attemptRecord, focus: 'summary' });
       setActiveView('history');
+      if (timedOut) {
+        showToast('Time expired — your quiz was automatically submitted.');
+      }
     } catch (err) {
       setStorageError(err?.message || 'Failed to save quiz attempt to IndexedDB.');
     }
@@ -471,7 +501,8 @@ export default function App() {
         pdfName: attempt.pdfName,
         questions: sourceQuestions,
       },
-      attempt.mode || 'exam'
+      attempt.mode || 'exam',
+      attempt.timeLimitMinutes ?? undefined
     );
   };
 
@@ -547,6 +578,7 @@ export default function App() {
   };
 
   const navigate = (viewId) => {
+    clearActiveSession();
     setActiveRunner(null);
     setReviewState(null);
     setActiveView(viewId);
@@ -624,10 +656,12 @@ export default function App() {
             </div>
           ) : activeRunner ? (
             <QuizRunnerView
-              quiz={activeRunner.quiz}
-              mode={activeRunner.mode}
+              session={activeRunner}
               onSubmit={handleSubmitQuiz}
-              onCancel={() => setActiveRunner(null)}
+              onCancel={() => {
+                clearActiveSession();
+                setActiveRunner(null);
+              }}
             />
           ) : reviewState ? (
             <ResultsReviewView

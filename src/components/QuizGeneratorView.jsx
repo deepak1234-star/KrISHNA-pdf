@@ -1,6 +1,7 @@
 import {
   AlertCircle,
   CheckCircle2,
+  Clock,
   Cpu,
   FileText,
   Loader2,
@@ -12,7 +13,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { useState } from 'react';
-import { QUESTION_TYPE_LABELS } from '../utils/formatters.js';
+import { DIFFICULTY_LABELS, QUESTION_TYPE_LABELS } from '../utils/formatters.js';
 
 const RULE_TYPES = ['mcq', 'fill_blank', 'true_false', 'direct', 'match'];
 const AI_TYPES = [
@@ -27,10 +28,19 @@ const AI_TYPES = [
 ];
 
 const DIFFICULTIES = [
-  { id: 'easy', label: 'Easy', desc: 'Direct concepts & basic recall' },
-  { id: 'medium', label: 'Medium', desc: 'Balanced dates, people & facts' },
-  { id: 'hard', label: 'Hard', desc: 'Detailed synthesis & closer options' },
+  { id: 'easy', label: 'Easy', desc: 'Direct facts, definitions, names & dates' },
+  { id: 'medium', label: 'Medium', desc: 'Conceptual connections & moderate distractors' },
+  { id: 'hard', label: 'Hard', desc: 'Multi-concept analysis & scenario applications' },
+  {
+    id: 'very_hard',
+    label: 'Very Hard',
+    desc: 'Elite competitive standard (UPSC / SSC / Banking / State PSC)',
+  },
 ];
+
+function isPositiveWholeNumber(val) {
+  return /^[1-9]\d*$/.test(String(val ?? '').trim());
+}
 
 export default function QuizGeneratorView({
   pdfs,
@@ -48,7 +58,8 @@ export default function QuizGeneratorView({
   const defaultTitle = selectedPdf ? `${selectedPdf.name.replace(/\.pdf$/i, '')} — Practice Quiz` : '';
 
   const [customTitle, setCustomTitle] = useState(null);
-  const [questionCount, setQuestionCount] = useState(10);
+  const [questionCountInput, setQuestionCountInput] = useState('10');
+  const [timeLimitInput, setTimeLimitInput] = useState('15');
   const [userPickedEngine, setUserPickedEngine] = useState(null);
   const [selectedTypes, setSelectedTypes] = useState([
     'mcq',
@@ -75,6 +86,20 @@ export default function QuizGeneratorView({
 
   const title = customTitle !== null ? customTitle : defaultTitle;
 
+  const parsedCount = isPositiveWholeNumber(questionCountInput)
+    ? Number.parseInt(questionCountInput.trim(), 10)
+    : null;
+  const parsedTimeLimit = isPositiveWholeNumber(timeLimitInput)
+    ? Number.parseInt(timeLimitInput.trim(), 10)
+    : null;
+
+  // Content feasibility check based on extracted PDF size
+  const estimatedFeasibleMax = selectedPdf
+    ? Math.max(4, Math.floor((selectedPdf.wordCount || 0) / (difficulty === 'very_hard' ? 38 : 22)))
+    : 0;
+  const exceedsFeasibility =
+    Boolean(selectedPdf && parsedCount) && parsedCount > estimatedFeasibleMax;
+
   const handleChangePdf = (newId) => {
     onSelectPdfId(newId);
     setCustomTitle(null);
@@ -97,6 +122,17 @@ export default function QuizGeneratorView({
     }
   };
 
+  const handleSelectDifficulty = (nextDiff) => {
+    setDifficulty(nextDiff);
+    if (nextDiff === 'very_hard' && engineMode === 'ai') {
+      // Ensure analytical/competitive formats are active for Very Hard
+      setSelectedTypes((prev) => {
+        const merged = new Set([...prev, 'mcq', 'conceptual', 'application', 'assertion_reason']);
+        return Array.from(merged);
+      });
+    }
+  };
+
   const toggleType = (typeId) => {
     setSelectedTypes((prev) =>
       prev.includes(typeId) ? prev.filter((t) => t !== typeId) : [...prev, typeId]
@@ -109,6 +145,15 @@ export default function QuizGeneratorView({
       setErrorMsg('Please upload or select a PDF first.');
       return;
     }
+    if (!parsedCount) {
+      setErrorMsg('Question count must be a positive whole number (1 or greater).');
+      return;
+    }
+    if (mode === 'exam' && !parsedTimeLimit) {
+      setErrorMsg('Exam time limit must be a positive whole number of minutes (1 or greater).');
+      return;
+    }
+
     const typesForRun =
       targetEngine === 'ai'
         ? activeTypes
@@ -125,7 +170,8 @@ export default function QuizGeneratorView({
     const result = await onGenerateQuiz({
       pdf: selectedPdf,
       title: title.trim() || `${selectedPdf.name.replace(/\.pdf$/i, '')} Quiz`,
-      questionCount: Math.max(1, Math.min(50, Number(questionCount) || 10)),
+      questionCount: parsedCount,
+      timeLimitMinutes: mode === 'exam' ? parsedTimeLimit : null,
       questionTypes: typesForRun,
       difficulty,
       engineMode: targetEngine,
@@ -142,7 +188,12 @@ export default function QuizGeneratorView({
     }
 
     if (result?.quiz) {
-      setGeneratedResult(result);
+      setGeneratedResult({
+        ...result,
+        requestedCount: parsedCount,
+        generatedCount: result.quiz.questions.length,
+        configuredTimeLimit: mode === 'exam' ? parsedTimeLimit : null,
+      });
       const newSigs = result.quiz.questions.map((q) => q.factSignature).filter(Boolean);
       const newQs = result.quiz.questions.map((q) => q.question).filter(Boolean);
       setUsedSignatures((prev) => (isRegenerate ? [...prev, ...newSigs] : newSigs));
@@ -164,7 +215,7 @@ export default function QuizGeneratorView({
       <div>
         <h1 className="text-xl font-bold text-slate-900">Quiz Generator</h1>
         <p className="text-sm text-slate-600">
-          Generate exam-style questions strictly from your PDF using Gemini AI or the offline Rule-Based engine.
+          Configure custom question count, exam duration, difficulty tier, and generation mode.
         </p>
       </div>
 
@@ -249,7 +300,7 @@ export default function QuizGeneratorView({
                       )}
                     </div>
                     <p className="mt-0.5 text-[11px] text-slate-600">
-                      8 question types (incl. Conceptual, Application &amp; Assertion-Reason) with answer verification.
+                      8 question types &amp; competitive-exam Very Hard reasoning with verification.
                     </p>
                   </div>
                 </button>
@@ -291,7 +342,7 @@ export default function QuizGeneratorView({
                       onChange={(e) => setVerifyAnswers(e.target.checked)}
                       className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600"
                     />
-                    <span>Independently verify AI answers against PDF text</span>
+                    <span>Independently verify answers &amp; difficulty against PDF</span>
                   </label>
                   <label className="flex cursor-pointer items-center gap-2">
                     <input
@@ -340,7 +391,7 @@ export default function QuizGeneratorView({
               )}
             </div>
 
-            {/* Quiz Title & Count */}
+            {/* Quiz Title & Uncapped Question Count */}
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <div className="sm:col-span-2">
                 <label className="block text-xs font-semibold text-slate-700 uppercase">
@@ -355,21 +406,34 @@ export default function QuizGeneratorView({
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-700 uppercase">
+                <label
+                  htmlFor="question-count-input"
+                  className="block text-xs font-semibold text-slate-700 uppercase"
+                >
                   Number of Questions
                 </label>
-                <div className="mt-1.5 flex items-center gap-2">
-                  <input
-                    type="number"
-                    min={1}
-                    max={50}
-                    value={questionCount}
-                    onChange={(e) => setQuestionCount(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
-                  />
-                </div>
+                <input
+                  id="question-count-input"
+                  type="number"
+                  min={1}
+                  step={1}
+                  value={questionCountInput}
+                  onChange={(e) => setQuestionCountInput(e.target.value)}
+                  placeholder="e.g. 10, 25, 100"
+                  className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
+                />
               </div>
             </div>
+
+            {exceedsFeasibility && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                Feasibility notice: &quot;{selectedPdf.name}&quot; contains{' '}
+                <strong>{selectedPdf.wordCount.toLocaleString()}</strong> words (~
+                {estimatedFeasibleMax} distinct high-quality questions estimated at{' '}
+                <strong>{DIFFICULTY_LABELS[difficulty]}</strong> difficulty). Fewer questions will
+                be generated if needed rather than adding filler.
+              </div>
+            )}
 
             {/* Question Types */}
             <div>
@@ -410,31 +474,42 @@ export default function QuizGeneratorView({
               </div>
             </div>
 
-            {/* Difficulty & Mode */}
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 uppercase">
-                  4. Difficulty Level
-                </label>
-                <div className="mt-2 grid grid-cols-3 gap-2">
-                  {DIFFICULTIES.map((d) => (
+            {/* Four Difficulty Levels */}
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 uppercase">
+                4. Difficulty Level
+              </label>
+              <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                {DIFFICULTIES.map((d) => {
+                  const isSelected = difficulty === d.id;
+                  const activeStyle =
+                    d.id === 'very_hard'
+                      ? 'border-purple-700 bg-purple-700 text-white'
+                      : 'border-indigo-600 bg-indigo-600 text-white';
+                  return (
                     <button
                       key={d.id}
                       type="button"
-                      onClick={() => setDifficulty(d.id)}
+                      onClick={() => handleSelectDifficulty(d.id)}
                       className={`rounded-lg border px-2.5 py-2 text-center text-xs font-semibold transition-colors ${
-                        difficulty === d.id
-                          ? 'border-indigo-600 bg-indigo-600 text-white'
+                        isSelected
+                          ? activeStyle
                           : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                       }`}
                       title={d.desc}
                     >
                       {d.label}
                     </button>
-                  ))}
-                </div>
+                  );
+                })}
               </div>
+              <p className="mt-1.5 text-[11px] text-slate-600">
+                {DIFFICULTIES.find((d) => d.id === difficulty)?.desc}
+              </p>
+            </div>
 
+            {/* Quiz Mode & User-Controlled Time Limit */}
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
                 <label className="block text-xs font-semibold text-slate-700 uppercase">
                   5. Quiz Mode
@@ -465,9 +540,42 @@ export default function QuizGeneratorView({
                 </div>
                 <p className="mt-1 text-[11px] text-slate-500">
                   {mode === 'exam'
-                    ? 'Answers stay hidden until you submit the quiz.'
-                    : 'Allows checking each answer immediately with explanations.'}
+                    ? 'Timed examination mode with answers hidden until submission.'
+                    : 'Untimed practice mode with immediate answer checking.'}
                 </p>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="time-limit-input"
+                  className="block text-xs font-semibold text-slate-700 uppercase"
+                >
+                  6. Time Limit (Minutes)
+                </label>
+                {mode === 'exam' ? (
+                  <>
+                    <div className="mt-2 flex items-center gap-2">
+                      <Clock className="h-4 w-4 shrink-0 text-slate-400" />
+                      <input
+                        id="time-limit-input"
+                        type="number"
+                        min={1}
+                        step={1}
+                        value={timeLimitInput}
+                        onChange={(e) => setTimeLimitInput(e.target.value)}
+                        placeholder="Minutes (e.g. 15, 60, 180)"
+                        className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
+                      />
+                    </div>
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      Countdown starts only when you click Start Exam and auto-submits when expired.
+                    </p>
+                  </>
+                ) : (
+                  <div className="mt-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-800">
+                    Untimed (Practice Mode)
+                  </div>
+                )}
               </div>
             </div>
 
@@ -558,7 +666,7 @@ export default function QuizGeneratorView({
             )}
           </div>
 
-          {/* Right Panel: Extracted Facts & Output Summary */}
+          {/* Right Panel: Extracted Facts & Pre-Start Summary */}
           <div className="space-y-4">
             {selectedPdf && (
               <div className="rounded-xl border border-slate-200 bg-white p-5">
@@ -572,31 +680,31 @@ export default function QuizGeneratorView({
                     </span>
                   </div>
                   <div className="flex justify-between rounded-md bg-slate-50 px-3 py-1.5">
-                    <span className="text-slate-600">Definitions & Terms</span>
+                    <span className="text-slate-600">Definitions &amp; Terms</span>
                     <span className="font-semibold text-slate-900">
                       {selectedPdf.stats?.definitionsCount ?? 0}
                     </span>
                   </div>
                   <div className="flex justify-between rounded-md bg-slate-50 px-3 py-1.5">
-                    <span className="text-slate-600">Dates & Events</span>
+                    <span className="text-slate-600">Dates &amp; Events</span>
                     <span className="font-semibold text-slate-900">
                       {selectedPdf.stats?.datesCount ?? 0}
                     </span>
                   </div>
                   <div className="flex justify-between rounded-md bg-slate-50 px-3 py-1.5">
-                    <span className="text-slate-600">People & Attributions</span>
+                    <span className="text-slate-600">People &amp; Attributions</span>
                     <span className="font-semibold text-slate-900">
                       {selectedPdf.stats?.peopleCount ?? 0}
                     </span>
                   </div>
                   <div className="flex justify-between rounded-md bg-slate-50 px-3 py-1.5">
-                    <span className="text-slate-600">Places & Capitals</span>
+                    <span className="text-slate-600">Places &amp; Capitals</span>
                     <span className="font-semibold text-slate-900">
                       {selectedPdf.stats?.placesCount ?? 0}
                     </span>
                   </div>
                   <div className="flex justify-between rounded-md bg-slate-50 px-3 py-1.5">
-                    <span className="text-slate-600">Quantities & Functions</span>
+                    <span className="text-slate-600">Quantities &amp; Functions</span>
                     <span className="font-semibold text-slate-900">
                       {(selectedPdf.stats?.quantitiesCount ?? 0) +
                         (selectedPdf.stats?.functionsCount ?? 0)}
@@ -616,7 +724,32 @@ export default function QuizGeneratorView({
                         Quiz Ready ({generatedResult.quiz.questions.length} Questions)
                       </h3>
                     </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600">
+
+                    <div className="mt-2.5 space-y-1.5 rounded-lg border border-slate-100 bg-slate-50 p-3 text-xs text-slate-700">
+                      <div className="flex justify-between">
+                        <span>Requested vs. Generated</span>
+                        <span className="font-semibold text-slate-900">
+                          {generatedResult.generatedCount} / {generatedResult.requestedCount}
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span>Difficulty</span>
+                        <span className="font-semibold text-slate-900">
+                          {DIFFICULTY_LABELS[generatedResult.quiz.config?.difficulty] ||
+                            generatedResult.quiz.config?.difficulty}
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span>Duration</span>
+                        <span className="font-semibold text-slate-900">
+                          {mode === 'exam' && parsedTimeLimit
+                            ? `${parsedTimeLimit} minute(s)`
+                            : 'Untimed (Practice)'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600">
                       <ShieldCheck className="h-3.5 w-3.5 text-indigo-600" />
                       <span>
                         {generatedResult.quiz.config?.engineMode === 'ai'
@@ -636,7 +769,13 @@ export default function QuizGeneratorView({
                     <div className="mt-4 flex flex-col gap-2">
                       <button
                         type="button"
-                        onClick={() => onStartQuiz(generatedResult.quiz, mode)}
+                        onClick={() =>
+                          onStartQuiz(
+                            generatedResult.quiz,
+                            mode,
+                            mode === 'exam' ? parsedTimeLimit : null
+                          )
+                        }
                         className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700"
                       >
                         <Play className="h-4 w-4" />

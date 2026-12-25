@@ -48,6 +48,7 @@ export default function ResultsReviewView({
           <p className="text-xs text-slate-500">
             Source: {attempt.pdfName} • Mode: {attempt.mode === 'practice' ? 'Practice' : 'Exam'} •
             Completed {formatDate(attempt.completedAt)}
+            {attempt.timedOut ? ' • Auto-submitted (Time Expired)' : ''}
           </p>
         </div>
 
@@ -186,7 +187,7 @@ export default function ResultsReviewView({
                 </span>
               </div>
 
-              <p className="mt-3 text-sm font-semibold text-slate-900">{item.question}</p>
+              <p className="mt-3 text-sm font-semibold whitespace-pre-line text-slate-900">{item.question}</p>
               {item.assertion && item.reason && (
                 <div className="mt-2 space-y-1 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
                   <div>

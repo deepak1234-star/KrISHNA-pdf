@@ -34,9 +34,13 @@ export async function POST(request) {
 
     if (action === 'verify') {
       const questions = Array.isArray(body?.questions) ? body.questions : [];
+      const targetDifficulty = ['easy', 'medium', 'hard', 'very_hard'].includes(body?.difficulty)
+        ? body.difficulty
+        : null;
       const result = await verifyQuestionsWithGemini({
         questions,
         pages,
+        targetDifficulty,
         model: body?.model,
       });
 
@@ -48,11 +52,12 @@ export async function POST(request) {
       return Response.json({ ok: true, ...result });
     }
 
-    const questionCount = Math.max(1, Math.min(25, Number(body?.questionCount) || 5));
+    const parsedCount = Number.parseInt(body?.questionCount, 10);
+    const questionCount = Number.isInteger(parsedCount) && parsedCount > 0 ? parsedCount : 5;
     const questionTypes = Array.isArray(body?.questionTypes) && body.questionTypes.length > 0
       ? body.questionTypes
       : ['mcq', 'fill_blank', 'true_false', 'direct', 'match'];
-    const difficulty = ['easy', 'medium', 'hard'].includes(body?.difficulty)
+    const difficulty = ['easy', 'medium', 'hard', 'very_hard'].includes(body?.difficulty)
       ? body.difficulty
       : 'medium';
 

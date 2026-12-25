@@ -4,6 +4,7 @@ import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import App from '../App.jsx';
+import { clearActiveSession } from '../utils/examSession.js';
 import { gradeQuizAttempt } from '../engine/grader.js';
 import {
   clearAllAttempts,
@@ -74,6 +75,7 @@ async function resetDb() {
 
 describe('Section 9A-F: IndexedDB v2, History Immutability, Backup & Edge Cases', () => {
   beforeEach(async () => {
+    clearActiveSession();
     await resetDb();
   });
 

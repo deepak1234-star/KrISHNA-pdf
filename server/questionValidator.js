@@ -11,10 +11,21 @@ export const ALL_AI_QUESTION_TYPES = [
   'assertion_reason',
 ];
 
+export const DIFFICULTY_LEVELS = ['easy', 'medium', 'hard', 'very_hard'];
+
 const OPTION_BASED_TYPES = new Set(['mcq', 'conceptual', 'application', 'assertion_reason']);
 
 function cleanStr(val) {
-  return typeof val === 'string' ? val.replace(/\s+/g, ' ').trim() : '';
+  return typeof val === 'string' ? val.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim() : '';
+}
+
+function formatMultiStatementQuestion(text) {
+  if (!/consider the following statements/i.test(text)) return text;
+  return text
+    .replace(/\s+(?=[1-4]\.\s)/g, '\n')
+    .replace(/\s+(?=Which of the statements)/i, '\n\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }
 
 function shuffleDeterministic(arr) {
@@ -46,12 +57,11 @@ export function isExcerptGrounded(sourceExcerpt, sourcePage, pages = []) {
     if (!pageNorm) continue;
     if (pageNorm.includes(excerptNorm)) return true;
 
-    // Sliding-window / content-token overlap check (>= 60% of excerpt content tokens present in page)
     const excerptTokens = tokenizeContent(excerpt);
     if (excerptTokens.length >= 3) {
       const pageTokenSet = new Set(tokenizeContent(p.text || ''));
       const hits = excerptTokens.filter((t) => pageTokenSet.has(t)).length;
-      if (hits / excerptTokens.length >= 0.6) return true;
+      if (hits / excerptTokens.length >= 0.55) return true;
     }
   }
 
@@ -59,10 +69,90 @@ export function isExcerptGrounded(sourceExcerpt, sourcePage, pages = []) {
 }
 
 /**
- * Validate and normalize a single candidate question produced by Gemini.
- * Returns { valid: true, question } or { valid: false, reason }.
+ * Deterministic difficulty validator: rejects questions whose actual reasoning complexity
+ * clearly falls below the requested targetDifficulty.
  */
-export function validateQuestionCandidate(raw, pages = []) {
+export function meetsDifficultyStandard(question, targetDifficulty) {
+  if (!targetDifficulty || targetDifficulty === 'easy' || targetDifficulty === 'medium') {
+    return { ok: true };
+  }
+
+  const text = `${question.question || ''} ${question.assertion || ''} ${question.reason || ''}`.trim();
+  const hasMultiStatement =
+    /(?:statement|consider the following|\b1\.\s|\bI\.\s|\(i\))/i.test(text) ||
+    (text.match(/\n/g) || []).length >= 2;
+  const hasAnalyticalCue =
+    /\b(why|how|infer|inference|implication|exception|not correct|incorrect|neither|both|compare|contrast|distinguish|evaluate|scenario|suppose|if\b|whereas|consequently|because|relationship|pairs|correctly matched)\b/i.test(
+      text
+    );
+  const wordCount = text.split(/\s+/).filter(Boolean).length;
+
+  if (targetDifficulty === 'hard') {
+    if (question.type === 'true_false' && wordCount < 14 && !hasAnalyticalCue) {
+      return { ok: false, reason: 'Question is too basic for Hard difficulty.' };
+    }
+    if (
+      (question.type === 'mcq' || question.type === 'direct') &&
+      wordCount < 11 &&
+      !hasAnalyticalCue &&
+      !hasMultiStatement
+    ) {
+      return { ok: false, reason: 'Simple recall stem does not meet Hard complexity.' };
+    }
+    return { ok: true };
+  }
+
+  if (targetDifficulty === 'very_hard') {
+    // Reject simple surface recall formats in Very Hard mode
+    if (question.type === 'fill_blank' || question.type === 'true_false') {
+      return {
+        ok: false,
+        reason: `Type "${question.type}" is too simple for Very Hard competitive exam standard.`,
+      };
+    }
+
+    if (question.type === 'direct' && wordCount < 16 && !hasAnalyticalCue) {
+      return {
+        ok: false,
+        reason: 'Direct recall question lacks multi-step analytical depth for Very Hard.',
+      };
+    }
+
+    const isComplexType =
+      question.type === 'assertion_reason' ||
+      question.type === 'application' ||
+      question.type === 'conceptual' ||
+      question.type === 'match';
+
+    if (question.type === 'mcq' && !hasMultiStatement && !hasAnalyticalCue && wordCount < 18) {
+      return {
+        ok: false,
+        reason: 'MCQ lacks multi-statement, inference, or analytical complexity required for Very Hard.',
+      };
+    }
+
+    if (!isComplexType && wordCount < 15 && !hasMultiStatement && !hasAnalyticalCue) {
+      return {
+        ok: false,
+        reason: 'Insufficient reasoning complexity for Very Hard.',
+      };
+    }
+
+    if ((question.explanation || '').length < 35) {
+      return {
+        ok: false,
+        reason: 'Very Hard requires a detailed reasoning explanation.',
+      };
+    }
+  }
+
+  return { ok: true };
+}
+
+/**
+ * Validate and normalize a single candidate question produced by Gemini.
+ */
+export function validateQuestionCandidate(raw, pages = [], targetDifficulty = null) {
   if (!raw || typeof raw !== 'object') {
     return { valid: false, reason: 'Candidate is not an object.' };
   }
@@ -72,15 +162,19 @@ export function validateQuestionCandidate(raw, pages = []) {
     return { valid: false, reason: `Unsupported question type: ${type}` };
   }
 
-  let questionText = cleanStr(raw.question);
+  let questionText = formatMultiStatementQuestion(cleanStr(raw.question));
   const explanation = cleanStr(raw.explanation);
   const sourceExcerpt = cleanStr(raw.sourceExcerpt);
-  const difficultyRaw = cleanStr(raw.difficulty).toLowerCase();
-  const difficulty = ['easy', 'medium', 'hard'].includes(difficultyRaw) ? difficultyRaw : 'medium';
+  const rawDiff = cleanStr(raw.difficulty).toLowerCase().replace(/\s+/g, '_');
+  const difficulty = DIFFICULTY_LEVELS.includes(rawDiff)
+    ? rawDiff
+    : DIFFICULTY_LEVELS.includes(targetDifficulty)
+    ? targetDifficulty
+    : 'medium';
 
   const maxPage = pages.length > 0 ? Math.max(...pages.map((p) => p.pageNumber || 1)) : 9999;
   const minPage = pages.length > 0 ? Math.min(...pages.map((p) => p.pageNumber || 1)) : 1;
-  let sourcePage = Number(raw.sourcePage);
+  const sourcePage = Number(raw.sourcePage);
   if (!Number.isInteger(sourcePage) || sourcePage < minPage || sourcePage > maxPage) {
     return { valid: false, reason: `Invalid sourcePage: ${raw.sourcePage}` };
   }
@@ -98,7 +192,7 @@ export function validateQuestionCandidate(raw, pages = []) {
   const base = {
     type,
     category: cleanStr(raw.category) || type,
-    difficulty,
+    difficulty: targetDifficulty || difficulty,
     question: questionText,
     explanation,
     sourcePage,
@@ -118,13 +212,18 @@ export function validateQuestionCandidate(raw, pages = []) {
       }
     }
 
-    // Allow conceptual & application questions to fall back to short-answer evaluation if Gemini omitted options
-    if (uniqueOpts.length === 0 && (type === 'conceptual' || type === 'application')) {
+    if (
+      uniqueOpts.length === 0 &&
+      (type === 'conceptual' || type === 'application') &&
+      targetDifficulty !== 'very_hard'
+    ) {
       const ans = cleanStr(raw.correctAnswer);
       if (!ans || ans.length < 2) {
         return { valid: false, reason: `${type} question missing options and correctAnswer.` };
       }
       base.correctAnswer = ans;
+      const diffCheck = meetsDifficultyStandard(base, targetDifficulty);
+      if (!diffCheck.ok) return { valid: false, reason: diffCheck.reason };
       base.factSignature = `ai:${type}:${normalizeForCompare(questionText)}`;
       return { valid: true, question: base };
     }
@@ -156,6 +255,10 @@ export function validateQuestionCandidate(raw, pages = []) {
 
     base.options = uniqueOpts;
     base.correctAnswer = matchedOption;
+
+    const diffCheck = meetsDifficultyStandard(base, targetDifficulty);
+    if (!diffCheck.ok) return { valid: false, reason: diffCheck.reason };
+
     base.factSignature = `ai:${type}:${normalizeForCompare(questionText)}`;
     return { valid: true, question: base };
   }
@@ -167,12 +270,13 @@ export function validateQuestionCandidate(raw, pages = []) {
     }
     base.options = ['True', 'False'];
     base.correctAnswer = ans === 'true' ? 'True' : 'False';
+    const diffCheck = meetsDifficultyStandard(base, targetDifficulty);
+    if (!diffCheck.ok) return { valid: false, reason: diffCheck.reason };
     base.factSignature = `ai:tf:${normalizeForCompare(questionText)}`;
     return { valid: true, question: base };
   }
 
   if (type === 'fill_blank') {
-    // Normalize runs of underscores to 8 underscores
     questionText = questionText.replace(/_{3,}/g, '________');
     if (!questionText.includes('________')) {
       return { valid: false, reason: 'Fill-in-the-blank question missing blank placeholder ________.' };
@@ -183,9 +287,12 @@ export function validateQuestionCandidate(raw, pages = []) {
     }
     base.question = questionText;
     base.correctAnswer = ans;
-    base.acceptedAnswers = Array.isArray(raw.acceptedAnswers) && raw.acceptedAnswers.length > 0
-      ? Array.from(new Set([ans, ...raw.acceptedAnswers.map(cleanStr).filter(Boolean)]))
-      : [ans];
+    base.acceptedAnswers =
+      Array.isArray(raw.acceptedAnswers) && raw.acceptedAnswers.length > 0
+        ? Array.from(new Set([ans, ...raw.acceptedAnswers.map(cleanStr).filter(Boolean)]))
+        : [ans];
+    const diffCheck = meetsDifficultyStandard(base, targetDifficulty);
+    if (!diffCheck.ok) return { valid: false, reason: diffCheck.reason };
     base.factSignature = `ai:fb:${normalizeForCompare(questionText)}:${normalizeForCompare(ans)}`;
     return { valid: true, question: base };
   }
@@ -196,6 +303,8 @@ export function validateQuestionCandidate(raw, pages = []) {
       return { valid: false, reason: 'Direct factual question missing correctAnswer.' };
     }
     base.correctAnswer = ans;
+    const diffCheck = meetsDifficultyStandard(base, targetDifficulty);
+    if (!diffCheck.ok) return { valid: false, reason: diffCheck.reason };
     base.factSignature = `ai:direct:${normalizeForCompare(questionText)}`;
     return { valid: true, question: base };
   }
@@ -238,6 +347,8 @@ export function validateQuestionCandidate(raw, pages = []) {
       acc[p.left] = p.right;
       return acc;
     }, {});
+    const diffCheck = meetsDifficultyStandard(base, targetDifficulty);
+    if (!diffCheck.ok) return { valid: false, reason: diffCheck.reason };
     base.factSignature = `ai:match:${cleanPairs.map((p) => normalizeForCompare(p.left)).sort().join('|')}`;
     return { valid: true, question: base };
   }
@@ -248,14 +359,19 @@ export function validateQuestionCandidate(raw, pages = []) {
 /**
  * Validate a batch of raw Gemini questions and deduplicate against existing/excluded signatures.
  */
-export function validateAndDeduplicateQuestions(rawQuestions, pages = [], excludeSignatures = []) {
+export function validateAndDeduplicateQuestions(
+  rawQuestions,
+  pages = [],
+  excludeSignatures = [],
+  targetDifficulty = null
+) {
   const rejected = [];
   const accepted = [];
   const seenSignatures = new Set(excludeSignatures || []);
   const seenTokenSets = [];
 
   for (const raw of rawQuestions || []) {
-    const check = validateQuestionCandidate(raw, pages);
+    const check = validateQuestionCandidate(raw, pages, targetDifficulty);
     if (!check.valid) {
       rejected.push({ reason: check.reason, question: raw?.question || '' });
       continue;

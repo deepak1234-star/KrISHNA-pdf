@@ -1,5 +1,5 @@
 import { AlertTriangle, Award, BarChart3, Clock, Target, TrendingUp } from 'lucide-react';
-import { QUESTION_TYPE_LABELS, formatDuration } from '../utils/formatters.js';
+import { DIFFICULTY_LABELS, QUESTION_TYPE_LABELS, formatDuration } from '../utils/formatters.js';
 
 export default function AnalyticsView({ attempts }) {
   if (attempts.length === 0) {
@@ -259,14 +259,16 @@ export default function AnalyticsView({ attempts }) {
         <div className="rounded-xl border border-slate-200 bg-white p-5">
           <h2 className="text-sm font-bold text-slate-900">Accuracy by Difficulty</h2>
           <div className="mt-4 space-y-3">
-            {['easy', 'medium', 'hard'].map((diff) => {
+            {['easy', 'medium', 'hard', 'very_hard'].map((diff) => {
               const stats = byDifficulty.get(diff);
               if (!stats) return null;
               const pct = Math.round((stats.correct / stats.total) * 100);
               return (
                 <div key={diff}>
                   <div className="flex justify-between text-xs">
-                    <span className="font-medium capitalize text-slate-800">{diff}</span>
+                    <span className="font-medium text-slate-800">
+                      {DIFFICULTY_LABELS[diff] || diff}
+                    </span>
                     <span className="font-semibold text-slate-700">
                       {stats.correct}/{stats.total} ({pct}%)
                     </span>
@@ -278,7 +280,9 @@ export default function AnalyticsView({ attempts }) {
                           ? 'bg-emerald-500'
                           : diff === 'medium'
                           ? 'bg-amber-500'
-                          : 'bg-rose-500'
+                          : diff === 'hard'
+                          ? 'bg-rose-500'
+                          : 'bg-purple-600'
                       }`}
                       style={{ width: `${pct}%` }}
                     />

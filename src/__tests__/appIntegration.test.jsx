@@ -4,6 +4,7 @@ import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import App from '../App.jsx';
+import { clearActiveSession } from '../utils/examSession.js';
 import { extractKnowledgeBase } from '../engine/textAnalysis.js';
 import {
   deletePdf,
@@ -123,6 +124,7 @@ describe('IndexedDB Persistence & Backup Integration', () => {
 
 describe('Full App UI Flow Integration', () => {
   beforeEach(async () => {
+    clearActiveSession();
     await importBackupData(
       {
         app: 'QuizForgePDF',
@@ -174,7 +176,7 @@ describe('Full App UI Flow Integration', () => {
     await user.click(screen.getByRole('button', { name: /Quiz Generator/i }));
 
     // Set question count to 4 and pick MCQ + True/False so interactions are fast
-    const countInput = screen.getByRole('spinbutton');
+    const countInput = screen.getByLabelText(/Number of Questions/i);
     await user.clear(countInput);
     await user.type(countInput, '4');
 

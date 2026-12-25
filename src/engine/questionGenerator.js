@@ -709,6 +709,89 @@ export function generateQuizFromPages(pages, options = {}) {
         });
       }
     }
+
+    // Multi-Statement Evaluation MCQs for Hard / Very Hard competitive exam mode
+    if (difficulty === 'hard' || difficulty === 'very_hard') {
+      const allFactsForStatements = shuffleWithRng(
+        [
+          ...facts.definitions,
+          ...facts.dates,
+          ...facts.people,
+          ...facts.places,
+          ...facts.quantities,
+          ...facts.functions,
+        ],
+        rng
+      );
+
+      for (let i = 0; i + 2 < allFactsForStatements.length; i += 3) {
+        const triple = allFactsForStatements.slice(i, i + 3);
+        const stmtItems = triple.map((fact, idx) => {
+          const makeFalse = idx % 2 === 1 || (i + idx) % 3 === 2;
+          if (makeFalse) {
+            const mutated = createFalseStatement(fact, pools, rng);
+            if (mutated) {
+              return {
+                num: idx + 1,
+                text: mutated.statement,
+                isTrue: false,
+                reason: mutated.explanation,
+                page: fact.pageNumber,
+                excerpt: fact.sentence,
+              };
+            }
+          }
+          return {
+            num: idx + 1,
+            text: fact.sentence,
+            isTrue: true,
+            reason: `Statement ${idx + 1} is directly supported on Page ${fact.pageNumber}.`,
+            page: fact.pageNumber,
+            excerpt: fact.sentence,
+          };
+        });
+
+        const trueNums = stmtItems.filter((s) => s.isTrue).map((s) => s.num);
+        if (trueNums.length === 0) continue;
+
+        const formatCombo = (nums) => {
+          if (nums.length === 1) return `${nums[0]} only`;
+          if (nums.length === 2) return `${nums[0]} and ${nums[1]} only`;
+          return '1, 2 and 3';
+        };
+
+        const correctLabel = formatCombo(trueNums);
+        const allCombos = [
+          '1 only',
+          '2 only',
+          '3 only',
+          '1 and 2 only',
+          '2 and 3 only',
+          '1 and 3 only',
+          '1, 2 and 3',
+        ];
+        const distCombos = shuffleWithRng(
+          allCombos.filter((c) => c !== correctLabel),
+          rng
+        ).slice(0, 3);
+
+        const stem = `Consider the following statements based on the document:\n1. ${stmtItems[0].text}\n2. ${stmtItems[1].text}\n3. ${stmtItems[2].text}\nWhich of the statements given above is/are correct?`;
+
+        pushCandidate({
+          type: 'mcq',
+          category: 'multi_statement',
+          question: stem,
+          options: shuffleWithRng([correctLabel, ...distCombos], rng),
+          correctAnswer: correctLabel,
+          explanation: stmtItems.map((s) => `(${s.num}) ${s.reason}`).join(' '),
+          sourcePage: stmtItems[0].page,
+          sourceExcerpt: stmtItems.map((s) => s.excerpt).join(' '),
+          difficulty: 'very_hard',
+          qualityScore: 95,
+          factSignature: `multi_stmt:${stmtItems.map((s) => normalizeForCompare(s.excerpt)).sort().join('|')}`,
+        });
+      }
+    }
   }
 
   // --- 2. GENERATE FILL IN THE BLANKS ---
@@ -1061,12 +1144,18 @@ export function generateQuizFromPages(pages, options = {}) {
   }
 
   // --- SELECTION, DIFFICULTY RANKING & DEDUPLICATION ---
+  const filteredCandidates =
+    difficulty === 'very_hard'
+      ? candidates.filter((c) => c.difficulty === 'very_hard' || c.difficulty === 'hard')
+      : candidates;
+
   const difficultyRank = (qDiff) => {
-    if (qDiff === difficulty) return 3;
+    if (qDiff === difficulty) return 4;
     if (
-      (difficulty === 'easy' && qDiff === 'medium') ||
-      (difficulty === 'hard' && qDiff === 'medium') ||
-      (difficulty === 'medium' && (qDiff === 'easy' || qDiff === 'hard'))
+      (difficulty === 'very_hard' && qDiff === 'hard') ||
+      (difficulty === 'hard' && (qDiff === 'very_hard' || qDiff === 'medium')) ||
+      (difficulty === 'medium' && (qDiff === 'easy' || qDiff === 'hard')) ||
+      (difficulty === 'easy' && qDiff === 'medium')
     ) {
       return 2;
     }
@@ -1074,7 +1163,7 @@ export function generateQuizFromPages(pages, options = {}) {
   };
 
   // Add slight jitter with rng so "Generate New Set" picks fresh ordering among equal-tier items
-  const ranked = candidates
+  const ranked = filteredCandidates
     .map((c) => ({
       ...c,
       rankScore: difficultyRank(c.difficulty) * 100 + c.qualityScore + rng() * 12,

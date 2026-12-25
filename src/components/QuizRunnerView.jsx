@@ -8,9 +8,11 @@ import {
   Send,
   XCircle,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { gradeQuestion } from '../engine/grader.js';
+import { saveActiveSession } from '../utils/examSession.js';
 import {
+  DIFFICULTY_LABELS,
   DIFFICULTY_STYLES,
   QUESTION_TYPE_LABELS,
   formatDuration,
@@ -25,21 +27,90 @@ function isQuestionAnswered(question, answer) {
   return typeof answer === 'string' && answer.trim().length > 0;
 }
 
-export default function QuizRunnerView({ quiz, mode = 'exam', onSubmit, onCancel }) {
+export default function QuizRunnerView({ session, onSubmit, onCancel }) {
+  const { quiz, mode = 'exam', timeLimitMinutes = null, startedAtMs, deadlineMs = null } = session;
   const questions = quiz.questions || [];
-  const [currentIndex, setCurrentIndex] = useState(0);
-  const [answers, setAnswers] = useState({});
-  const [flagged, setFlagged] = useState({});
+
+  const [currentIndex, setCurrentIndex] = useState(session.currentIndex || 0);
+  const [answers, setAnswers] = useState(session.answers || {});
+  const [flagged, setFlagged] = useState(session.flagged || {});
   const [revealed, setRevealed] = useState({});
-  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [showConfirmModal, setShowConfirmModal] = useState(false);
 
+  const autoSubmittedRef = useRef(false);
+  const latestAnswersRef = useRef(answers);
+  const latestFlaggedRef = useRef(flagged);
+
   useEffect(() => {
+    latestAnswersRef.current = answers;
+  }, [answers]);
+
+  useEffect(() => {
+    latestFlaggedRef.current = flagged;
+  }, [flagged]);
+
+  // Persist active exam state & answers so browser refresh never resets deadline or progress
+  useEffect(() => {
+    saveActiveSession({
+      ...session,
+      answers,
+      flagged,
+      currentIndex,
+    });
+  }, [session, answers, flagged, currentIndex]);
+
+  const computeTimeTakenSeconds = (currentTimeMs) => {
+    const rawElapsed = Math.max(0, Math.round((currentTimeMs - startedAtMs) / 1000));
+    if (deadlineMs && timeLimitMinutes) {
+      return Math.min(timeLimitMinutes * 60, rawElapsed);
+    }
+    return rawElapsed;
+  };
+
+  useEffect(() => {
+    const getElapsedSeconds = (currentTimeMs) => {
+      const rawElapsed = Math.max(0, Math.round((currentTimeMs - startedAtMs) / 1000));
+      if (deadlineMs && timeLimitMinutes) {
+        return Math.min(timeLimitMinutes * 60, rawElapsed);
+      }
+      return rawElapsed;
+    };
+
+    if (deadlineMs && Date.now() >= deadlineMs && !autoSubmittedRef.current) {
+      autoSubmittedRef.current = true;
+      onSubmit({
+        answers: latestAnswersRef.current,
+        flaggedIds: Object.keys(latestFlaggedRef.current).filter((id) => latestFlaggedRef.current[id]),
+        timeTakenSeconds: timeLimitMinutes ? timeLimitMinutes * 60 : getElapsedSeconds(Date.now()),
+        timedOut: true,
+      });
+      return;
+    }
+
     const timer = setInterval(() => {
-      setElapsedSeconds((s) => s + 1);
+      const currentTime = Date.now();
+      setNowMs(currentTime);
+
+      if (deadlineMs && currentTime >= deadlineMs && !autoSubmittedRef.current) {
+        autoSubmittedRef.current = true;
+        clearInterval(timer);
+        onSubmit({
+          answers: latestAnswersRef.current,
+          flaggedIds: Object.keys(latestFlaggedRef.current).filter((id) => latestFlaggedRef.current[id]),
+          timeTakenSeconds: timeLimitMinutes ? timeLimitMinutes * 60 : getElapsedSeconds(currentTime),
+          timedOut: true,
+        });
+      }
     }, 1000);
+
     return () => clearInterval(timer);
-  }, []);
+  }, [deadlineMs, timeLimitMinutes, startedAtMs, onSubmit]);
+
+  const remainingSeconds = deadlineMs
+    ? Math.max(0, Math.ceil((deadlineMs - nowMs) / 1000))
+    : null;
+  const elapsedSeconds = Math.max(0, Math.floor((nowMs - startedAtMs) / 1000));
 
   const currentQ = questions[currentIndex];
   if (!currentQ) {
@@ -93,13 +164,25 @@ export default function QuizRunnerView({ quiz, mode = 'exam', onSubmit, onCancel
   };
 
   const handleConfirmSubmit = () => {
+    if (autoSubmittedRef.current) return;
+    autoSubmittedRef.current = true;
     setShowConfirmModal(false);
     onSubmit({
       answers,
       flaggedIds: Object.keys(flagged).filter((id) => flagged[id]),
-      timeTakenSeconds: elapsedSeconds,
+      timeTakenSeconds: computeTimeTakenSeconds(Date.now()),
+      timedOut: false,
     });
   };
+
+  const timerStyle =
+    remainingSeconds !== null
+      ? remainingSeconds <= 15
+        ? 'border-rose-300 bg-rose-50 text-rose-800'
+        : remainingSeconds <= 60
+        ? 'border-amber-300 bg-amber-50 text-amber-800'
+        : 'border-slate-200 bg-slate-50 text-slate-800'
+      : 'border-emerald-200 bg-emerald-50 text-emerald-800';
 
   return (
     <div className="space-y-4">
@@ -125,9 +208,16 @@ export default function QuizRunnerView({ quiz, mode = 'exam', onSubmit, onCancel
         </div>
 
         <div className="flex items-center gap-3">
-          <div className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-sm font-mono font-semibold text-slate-800">
-            <Clock className="h-4 w-4 text-slate-500" />
-            {formatDuration(elapsedSeconds)}
+          <div
+            data-testid="quiz-timer"
+            className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-sm font-mono font-semibold ${timerStyle}`}
+          >
+            <Clock className="h-4 w-4" />
+            {remainingSeconds !== null ? (
+              <span>{formatDuration(remainingSeconds)}</span>
+            ) : (
+              <span>{formatDuration(elapsedSeconds)} (Untimed)</span>
+            )}
           </div>
           <button
             type="button"
@@ -154,11 +244,11 @@ export default function QuizRunnerView({ quiz, mode = 'exam', onSubmit, onCancel
                   {QUESTION_TYPE_LABELS[currentQ.type] || currentQ.type}
                 </span>
                 <span
-                  className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold capitalize ${
+                  className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${
                     DIFFICULTY_STYLES[currentQ.difficulty] || DIFFICULTY_STYLES.medium
                   }`}
                 >
-                  {currentQ.difficulty}
+                  {DIFFICULTY_LABELS[currentQ.difficulty] || currentQ.difficulty}
                 </span>
               </div>
 
@@ -178,7 +268,7 @@ export default function QuizRunnerView({ quiz, mode = 'exam', onSubmit, onCancel
 
             {/* Question Prompt */}
             <div className="mt-5">
-              <h2 className="text-base leading-relaxed font-semibold text-slate-900 sm:text-lg">
+              <h2 className="text-base leading-relaxed font-semibold whitespace-pre-line text-slate-900 sm:text-lg">
                 {currentQ.question}
               </h2>
               {currentQ.type === 'assertion_reason' && currentQ.assertion && currentQ.reason && (

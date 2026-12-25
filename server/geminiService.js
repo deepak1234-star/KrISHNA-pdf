@@ -18,6 +18,33 @@ const TYPE_DESCRIPTIONS = {
     'Assertion and Reason (assertion_reason): Provide "assertion" (Statement A) and "reason" (Statement R) grounded in the text, set question to "Evaluate Assertion (A) and Reason (R):", and use the exact 4 standard options: ["Both A and R are true, and R is the correct explanation of A.", "Both A and R are true, but R is not the correct explanation of A.", "A is true, but R is false.", "A is false, but R is true."].',
 };
 
+const DIFFICULTY_GUIDANCE = {
+  easy: `DIFFICULTY LEVEL: EASY
+- Focus on direct factual recall, clear definitions, names, dates, and basic standalone concepts.
+- Use straightforward, unambiguous MCQ stems and clearly distinct distractors from the text.`,
+
+  medium: `DIFFICULTY LEVEL: MEDIUM
+- Focus on conceptual understanding, relationships between facts, and straightforward applications.
+- Use moderate distractors that require understanding the passage rather than superficial word matching.`,
+
+  hard: `DIFFICULTY LEVEL: HARD
+- Require multi-concept integration, analytical comparisons, scenario-based application, and statement-based MCQs.
+- Use plausible, closely related distractors grounded in the text.`,
+
+  very_hard: `DIFFICULTY LEVEL: VERY HARD — ELITE COMPETITIVE EXAMINATION STANDARD (UPSC Civil Services, SSC CGL, Banking, State PSC)
+You MUST craft genuinely challenging questions matching premier Indian & international competitive examinations:
+- Prioritize:
+  1. Multi-statement evaluation MCQs (e.g., "Consider the following statements regarding X:\n1. ...\n2. ...\n3. ...\nWhich of the statements given above is/are correct?" with options like "1 and 2 only", "2 and 3 only", "1 and 3 only", "1, 2 and 3" OR "Only one", "Only two", "All three", "None").
+  2. Assertion (A) and Reason (R) questions testing subtle causal links vs. merely true-but-unrelated statements.
+  3. Multi-concept integration, logical inferences strictly supported by the text, exception-based questions ("Which of the following is NOT...", "Except..."), unfamiliar scenario applications, and advanced factual/conceptual comparisons.
+- STRICT VERY HARD RULES:
+  * Do NOT create simple 1-step recall, basic definitions, or trivial True/False / Fill-in-the-blank questions.
+  * Distractors must be closely related and eliminate trivial guessing (avoid obvious elimination patterns).
+  * NEVER invent outside facts or fabricate interpretations. Clearly distinguish source-stated facts from valid logical inferences.
+  * Explanations MUST explain both why the correct option is right and why key distracting statements/options are incorrect based on the PDF.
+  * If the provided text lacks enough interconnected concepts for genuine VERY HARD questions, return FEWER questions (or even 0) rather than downgrading to ordinary questions.`,
+};
+
 const GENERATION_SCHEMA = {
   type: Type.OBJECT,
   properties: {
@@ -75,9 +102,11 @@ const VERIFICATION_SCHEMA = {
           index: { type: Type.INTEGER },
           isSupported: { type: Type.BOOLEAN },
           isUnambiguous: { type: Type.BOOLEAN },
+          matchesDifficulty: { type: Type.BOOLEAN },
+          assessedDifficulty: { type: Type.STRING },
           reason: { type: Type.STRING },
         },
-        required: ['index', 'isSupported', 'isUnambiguous', 'reason'],
+        required: ['index', 'isSupported', 'isUnambiguous', 'matchesDifficulty', 'reason'],
       },
     },
   },
@@ -231,30 +260,45 @@ export async function generateChunkWithGemini({
     .map((p) => `=== PAGE ${p.pageNumber} ===\n${p.text}`)
     .join('\n\n');
 
-  const typeInstructions = questionTypes
+  const effectiveTypes =
+    difficulty === 'very_hard'
+      ? questionTypes.filter((t) => t !== 'fill_blank' && t !== 'true_false')
+      : questionTypes;
+
+  const finalTypes =
+    effectiveTypes.length > 0
+      ? effectiveTypes
+      : ['mcq', 'conceptual', 'application', 'assertion_reason'];
+
+  const typeInstructions = finalTypes
     .map((t) => `- ${TYPE_DESCRIPTIONS[t] || t}`)
     .join('\n');
 
   const avoidBlock =
     excludeQuestions.length > 0
       ? `\nDO NOT repeat or closely paraphrase any of these already-generated questions:\n${excludeQuestions
-          .slice(0, 25)
+          .slice(0, 30)
           .map((q) => `- ${q}`)
           .join('\n')}\n`
       : '';
 
-  const systemInstruction = `You are a strict academic examination author.
+  const diffGuide = DIFFICULTY_GUIDANCE[difficulty] || DIFFICULTY_GUIDANCE.medium;
+
+  const systemInstruction = `You are a strict academic and competitive examination author.
 Generate high-quality, unambiguous exam questions STRICTLY grounded in the provided PDF text.
-Rules:
-1. NEVER invent facts, dates, names, or concepts not explicitly stated in the PDF text.
+
+${diffGuide}
+
+Core Output Rules:
+1. NEVER invent facts, dates, names, or concepts not explicitly supported by the PDF text.
 2. Every question MUST include an exact "sourcePage" (integer matching a === PAGE N === header) and a verbatim "sourceExcerpt" copied directly from that page supporting the answer.
 3. Every question MUST include a non-empty "correctAnswer" string.
 4. For "mcq", "conceptual", "application", and "assertion_reason": ALWAYS provide "options" with exactly 4 unique strings, and set "correctAnswer" to the EXACT string of one of those 4 options.
 5. For "assertion_reason": ALWAYS include both "assertion" and "reason" strings plus the 4 standard options.
 6. For "match": provide 3 to 5 unique items in "pairs" ({ left, right }) and set "correctAnswer" to "match_pairs".
 7. For "fill_blank": include "________" in "question" where the answer belongs.
-8. Set "difficulty" to "${difficulty}" (or match the cognitive complexity of "${difficulty}").
-9. If the provided text does not contain enough factual material for ${questionCount} distinct high-quality questions, generate FEWER questions rather than creating low-quality, repetitive, or speculative items.
+8. Set "difficulty" to "${difficulty}".
+9. If the provided text lacks sufficient material for ${questionCount} distinct questions meeting "${difficulty}" standards, generate FEWER questions rather than creating filler or downgrading difficulty.
 10. Return valid JSON matching the requested schema.`;
 
   const userPrompt = `Requested question count (maximum): ${questionCount}
@@ -275,7 +319,7 @@ ${formattedPages}`;
           systemInstruction,
           responseMimeType: 'application/json',
           responseSchema: GENERATION_SCHEMA,
-          temperature: 0.35,
+          temperature: difficulty === 'very_hard' ? 0.25 : 0.35,
         },
       })
     );
@@ -301,7 +345,8 @@ ${formattedPages}`;
   const { accepted, rejected } = validateAndDeduplicateQuestions(
     rawList,
     pages,
-    excludeSignatures
+    excludeSignatures,
+    difficulty
   );
 
   return {
@@ -312,10 +357,15 @@ ${formattedPages}`;
 }
 
 /**
- * Independent second-pass verification with Gemini: checks each candidate answer
- * strictly against its cited source page text and discards unverified items.
+ * Independent second-pass verification with Gemini: checks factual support,
+ * unambiguity, AND whether actual reasoning complexity meets targetDifficulty.
  */
-export async function verifyQuestionsWithGemini({ questions, pages, model: modelOverride }) {
+export async function verifyQuestionsWithGemini({
+  questions,
+  pages,
+  targetDifficulty = null,
+  model: modelOverride,
+}) {
   if (!Array.isArray(questions) || questions.length === 0) {
     return { verified: [], discardedCount: 0, model: modelOverride || DEFAULT_GEMINI_MODEL };
   }
@@ -323,10 +373,14 @@ export async function verifyQuestionsWithGemini({ questions, pages, model: model
   const ai = getAiClient();
   const model = (modelOverride || process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL).trim();
 
-  const pageMap = new Map(pages.map((p) => [p.pageNumber, p.text]));
+  const formattedPages = pages
+    .map((p) => `=== PAGE ${p.pageNumber} ===\n${p.text}`)
+    .join('\n\n');
+
   const itemsToVerify = questions.map((q, idx) => ({
     index: idx,
     type: q.type,
+    requestedDifficulty: targetDifficulty || q.difficulty || 'medium',
     question: q.question,
     assertion: q.assertion || undefined,
     reason: q.reason || undefined,
@@ -334,20 +388,29 @@ export async function verifyQuestionsWithGemini({ questions, pages, model: model
     pairs: q.pairs ? q.pairs.map((p) => ({ left: p.left, right: p.right })) : undefined,
     correctAnswer: q.correctAnswer,
     sourcePage: q.sourcePage,
-    pageText: pageMap.get(q.sourcePage) || q.sourceExcerpt,
+    sourceExcerpt: q.sourceExcerpt,
   }));
 
-  const systemInstruction = `You are an independent exam fact-checker.
-For each question item, compare the question and proposed correctAnswer strictly against "pageText".
-Mark isSupported=true ONLY if the proposed answer is directly and factually supported by pageText without assumptions or outside knowledge.
-Mark isUnambiguous=true ONLY if the question is clear and has no competing/equally-valid option among the choices.`;
+  const diffAuditInstruction = targetDifficulty
+    ? `3. Mark matchesDifficulty=true ONLY if the question is appropriate for "${targetDifficulty}" level:
+   - easy: direct factual recall or definitions.
+   - medium: conceptual understanding, cause-effect, or connecting facts from the text.
+   - hard: multi-concept analysis, scenario application, statement-based evaluation, or comparisons.
+   - very_hard: elite competitive exam standard (UPSC/SSC/Banking/State PSC) requiring multi-statement evaluation, Assertion-Reason causal testing, multi-step inference, exception analysis, or subtle closely-related distractors. Simple 1-step factual recall MUST be marked matchesDifficulty=false for very_hard.`
+    : '3. Set matchesDifficulty=true if the question matches its requestedDifficulty.';
+
+  const systemInstruction = `You are an independent exam fact-checker and difficulty auditor.
+Compare each question item strictly against the provided SOURCE PDF PAGES (note that Hard and Very Hard questions may synthesize facts across multiple pages):
+1. Mark isSupported=true ONLY if the proposed correctAnswer (and any true statements) is directly and factually supported by the SOURCE PDF PAGES without outside assumptions.
+2. Mark isUnambiguous=true ONLY if the question is clear and has exactly one valid answer among the choices.
+${diffAuditInstruction}`;
 
   let rawResponse;
   try {
     rawResponse = await callGeminiWithRetry(() =>
       ai.models.generateContent({
         model,
-        contents: JSON.stringify({ items: itemsToVerify }),
+        contents: `SOURCE PDF PAGES:\n${formattedPages}\n\nQUESTIONS TO VERIFY:\n${JSON.stringify(itemsToVerify)}`,
         config: {
           systemInstruction,
           responseMimeType: 'application/json',
@@ -386,11 +449,16 @@ Mark isUnambiguous=true ONLY if the question is clear and has no competing/equal
 
   questions.forEach((q, idx) => {
     const verdict = verdictMap.get(idx);
-    if (verdict && verdict.isSupported === true && verdict.isUnambiguous === true) {
+    if (
+      verdict &&
+      verdict.isSupported === true &&
+      verdict.isUnambiguous === true &&
+      verdict.matchesDifficulty !== false
+    ) {
       verified.push({
         ...q,
         verifiedByAI: true,
-        verificationNote: verdict.reason || 'Verified against source page.',
+        verificationNote: verdict.reason || 'Verified against source page and difficulty standard.',
       });
     } else {
       discardedCount++;
