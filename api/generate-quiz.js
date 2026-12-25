@@ -120,14 +120,20 @@ export async function POST(request) {
     return Response.json({ ok: true, ...result });
   } catch (err) {
     outcome = 'error';
-    console.error(`[api/generate-quiz:${action}]`, err?.code || 'ERR', err?.message || err);
+    const safeMsg = String(err?.message || 'Internal error generating AI quiz.').replace(
+      /AQ\.[A-Za-z0-9._-]+|AIza[A-Za-z0-9_-]{10,}/g,
+      '[REDACTED]'
+    );
+    console.error(`[api/generate-quiz:${action}]`, err?.code || 'ERR', safeMsg);
 
     const status = err?.status && err.status >= 400 && err.status < 600 ? err.status : 500;
     return Response.json(
       {
         ok: false,
         code: err?.code || 'SERVER_ERROR',
-        message: err?.message || 'Internal error generating AI quiz.',
+        retryable: typeof err?.retryable === 'boolean' ? err.retryable : status >= 500 || status === 429,
+        retryAfterMs: err?.retryAfterMs ?? null,
+        message: safeMsg,
       },
       { status }
     );

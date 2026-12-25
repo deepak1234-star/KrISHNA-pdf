@@ -157,14 +157,32 @@ export function getGeminiConfig() {
   };
 }
 
-function classifyGeminiError(err) {
+function redactSecrets(text) {
+  return String(text || '')
+    .replace(/AQ\.[A-Za-z0-9._-]+/g, '[REDACTED_KEY]')
+    .replace(/AIza[A-Za-z0-9_-]{10,}/g, '[REDACTED_KEY]');
+}
+
+function parseRetryAfterMs(rawMsg) {
+  const secMatch = String(rawMsg || '').match(/retry in\s+(?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)s/i);
+  if (!secMatch) return null;
+  const hrs = Number.parseFloat(secMatch[1] || '0');
+  const mins = Number.parseFloat(secMatch[2] || '0');
+  const secs = Number.parseFloat(secMatch[3] || '0');
+  return Math.round((hrs * 3600 + mins * 60 + secs) * 1000);
+}
+
+export function classifyGeminiError(err) {
   const status = err?.status || err?.code || 500;
-  const rawMsg = err?.message || 'Unknown Gemini API error';
+  const detailsText = err?.details ? JSON.stringify(err.details) : '';
+  const rawMsg = redactSecrets(`${err?.message || 'Unknown Gemini API error'} ${detailsText}`);
 
   if (err?.name === 'AbortError' || /timeout|timed out/i.test(rawMsg)) {
     return {
       status: 504,
       code: 'TIMEOUT',
+      retryable: true,
+      retryAfterMs: null,
       message: 'Gemini API request timed out. Please retry or use a smaller question batch.',
     };
   }
@@ -172,21 +190,74 @@ function classifyGeminiError(err) {
     return {
       status: 401,
       code: 'AUTH_ERROR',
+      retryable: false,
+      retryAfterMs: null,
       message: 'Gemini API authentication failed. Please verify the server GEMINI_API_KEY configuration.',
     };
   }
-  if (status === 429 || /rate limit|quota|resource_exhausted/i.test(rawMsg)) {
+  if (status === 402 || status === 429 || /rate limit|quota|resource_exhausted|billing/i.test(rawMsg)) {
+    const retryAfterMs = parseRetryAfterMs(rawMsg);
+    const isZeroLimitOrBilling =
+      status === 402 ||
+      /limit:\s*0\b|"quotaValue":\s*"0"/i.test(rawMsg) ||
+      /billing.*(?:not enabled|disabled|required|suspended)|payment method/i.test(rawMsg);
+
+    if (isZeroLimitOrBilling) {
+      return {
+        status: 429,
+        code: 'BILLING_QUOTA_ERROR',
+        retryable: false,
+        retryAfterMs: null,
+        message:
+          'Gemini API billing/plan quota is unavailable (quota limit is 0 or billing is not enabled on the project).',
+      };
+    }
+
+    const isDaily =
+      /RequestsPerDay|PerDay|requests per day|free_tier_requests|daily.*quota/i.test(rawMsg) ||
+      (retryAfterMs !== null && retryAfterMs > 120000);
+
+    if (isDaily) {
+      const limitMatch = rawMsg.match(/limit:\s*(\d+)/i);
+      const retryStrMatch = rawMsg.match(/retry in\s+([^\s.\n]+)/i);
+      const limitNote = limitMatch ? ` (${limitMatch[1]} requests/day limit)` : '';
+      const resetNote = retryStrMatch ? ` Retry in ${retryStrMatch[1]}.` : '';
+      return {
+        status: 429,
+        code: 'QUOTA_EXHAUSTED_DAILY',
+        retryable: false,
+        retryAfterMs,
+        message: `Gemini API daily request quota exhausted${limitNote}.${resetNote} Switch to a billed API key or wait for the daily reset.`,
+      };
+    }
+
+    const isTpm = /TokensPerMinute|tokens per minute|input_token|output_token/i.test(rawMsg);
+    if (isTpm) {
+      return {
+        status: 429,
+        code: 'RATE_LIMIT_TPM',
+        retryable: true,
+        retryAfterMs: retryAfterMs && retryAfterMs <= 30000 ? retryAfterMs : null,
+        message:
+          'Gemini API tokens-per-minute (TPM) limit reached. Retrying with backoff or smaller chunks.',
+      };
+    }
+
     return {
       status: 429,
-      code: 'RATE_LIMIT',
+      code: 'RATE_LIMIT_RPM',
+      retryable: true,
+      retryAfterMs: retryAfterMs && retryAfterMs <= 30000 ? retryAfterMs : null,
       message:
-        'Gemini API rate limit or quota exceeded. Please wait briefly and try again.',
+        'Gemini API requests-per-minute (RPM) limit reached. Applying exponential backoff before retrying.',
     };
   }
   if (/token|context|payload|too large|max_tokens/i.test(rawMsg)) {
     return {
       status: 413,
       code: 'TOKEN_LIMIT',
+      retryable: false,
+      retryAfterMs: null,
       message: 'Input chunk exceeded Gemini token limits and will be split into a smaller batch.',
     };
   }
@@ -194,6 +265,8 @@ function classifyGeminiError(err) {
     return {
       status: 400,
       code: 'MODEL_UNAVAILABLE',
+      retryable: false,
+      retryAfterMs: null,
       message: 'Configured Gemini model is unavailable for this API key. Check GEMINI_MODEL.',
     };
   }
@@ -201,19 +274,37 @@ function classifyGeminiError(err) {
     return {
       status: 503,
       code: 'SERVICE_UNAVAILABLE',
-      message: 'Gemini API is temporarily overloaded. Please retry shortly.',
+      retryable: true,
+      retryAfterMs: null,
+      message: 'Gemini API is temporarily overloaded. Retrying shortly.',
     };
   }
   return {
     status: 502,
     code: 'AI_UPSTREAM_ERROR',
+    retryable: false,
+    retryAfterMs: null,
     message: 'Failed to generate questions from Gemini AI. Please retry.',
   };
 }
 
+function toClassifiedError(err) {
+  const classified = classifyGeminiError(err);
+  const wrapped = new Error(classified.message);
+  wrapped.status = classified.status;
+  wrapped.code = classified.code;
+  wrapped.retryable = classified.retryable;
+  wrapped.retryAfterMs = classified.retryAfterMs;
+  return wrapped;
+}
+
 function isRetryableError(err) {
-  // Never retry a slow timeout inside the same 60s serverless request; client handles timeout retry/chunk-split.
+  // Never retry a slow timeout inside the same 60s serverless request or a permanent daily/billing quota failure.
   if (err?.name === 'AbortError' || /timeout|timed out/i.test(err?.message || '')) {
+    return false;
+  }
+  const classified = classifyGeminiError(err);
+  if (classified.code === 'QUOTA_EXHAUSTED_DAILY' || classified.code === 'BILLING_QUOTA_ERROR') {
     return false;
   }
   const status = err?.status || err?.code;
@@ -339,11 +430,7 @@ Never invent outside information.`;
       })
     );
   } catch (err) {
-    const classified = classifyGeminiError(err);
-    const wrapped = new Error(classified.message);
-    wrapped.status = classified.status;
-    wrapped.code = classified.code;
-    throw wrapped;
+    throw toClassifiedError(err);
   }
 
   let parsed;
@@ -507,11 +594,7 @@ ${formattedPages}`;
       })
     );
   } catch (err) {
-    const classified = classifyGeminiError(err);
-    const wrapped = new Error(classified.message);
-    wrapped.status = classified.status;
-    wrapped.code = classified.code;
-    throw wrapped;
+    throw toClassifiedError(err);
   }
 
   let parsed;
@@ -610,11 +693,7 @@ ${diffAuditInstruction}`;
       })
     );
   } catch (err) {
-    const classified = classifyGeminiError(err);
-    const wrapped = new Error(classified.message);
-    wrapped.status = classified.status;
-    wrapped.code = classified.code;
-    throw wrapped;
+    throw toClassifiedError(err);
   }
 
   let parsed;
@@ -712,10 +791,6 @@ Rules:
       model,
     };
   } catch (err) {
-    const classified = classifyGeminiError(err);
-    const wrapped = new Error(classified.message);
-    wrapped.status = classified.status;
-    wrapped.code = classified.code;
-    throw wrapped;
+    throw toClassifiedError(err);
   }
 }

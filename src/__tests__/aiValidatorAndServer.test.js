@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { POST as extractVisualHandler } from '../../api/extract-visual.js';
 import { POST as generateQuizHandler } from '../../api/generate-quiz.js';
 import { GET as healthHandler } from '../../api/health.js';
+import { classifyGeminiError } from '../../server/geminiService.js';
 import {
   ALLOWED_QUESTION_TYPES,
   isExcerptGrounded,
@@ -246,5 +247,39 @@ describe('Chunking, Grading & Server Endpoint Validation', () => {
     } finally {
       if (prevKey !== undefined) process.env.GEMINI_API_KEY = prevKey;
     }
+  });
+
+  it('classifies RPM, TPM, daily quota, and billing errors separately and redacts leaked API keys', () => {
+    const rpm = classifyGeminiError({
+      status: 429,
+      message: 'Quota exceeded for RequestsPerMinute. Please retry in 12.5s.',
+    });
+    expect(rpm.code).toBe('RATE_LIMIT_RPM');
+    expect(rpm.retryable).toBe(true);
+    expect(rpm.retryAfterMs).toBe(12500);
+
+    const tpm = classifyGeminiError({
+      status: 429,
+      message: 'Quota exceeded for metric: TokensPerMinute limit exceeded.',
+    });
+    expect(tpm.code).toBe('RATE_LIMIT_TPM');
+    expect(tpm.retryable).toBe(true);
+
+    const daily = classifyGeminiError({
+      status: 429,
+      message:
+        'Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20, GenerateRequestsPerDayPerProjectPerModel-FreeTier. Please retry in 16h16m32s.',
+    });
+    expect(daily.code).toBe('QUOTA_EXHAUSTED_DAILY');
+    expect(daily.retryable).toBe(false);
+    expect(daily.message).toContain('20 requests/day');
+
+    const billing = classifyGeminiError({
+      status: 429,
+      message: 'Quota exceeded, limit: 0, billing is not enabled for this project. Key AQ.Ab8RN6FakeSecretKey123',
+    });
+    expect(billing.code).toBe('BILLING_QUOTA_ERROR');
+    expect(billing.retryable).toBe(false);
+    expect(billing.message).not.toContain('AQ.Ab8RN6');
   });
 });

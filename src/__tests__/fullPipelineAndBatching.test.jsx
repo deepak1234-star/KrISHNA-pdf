@@ -348,4 +348,54 @@ describe('Full Document Coverage, Exact Question Counts (10/20/40/50) & Batch Re
       globalThis.fetch = origFetch;
     }
   });
+
+  it('halts immediately on permanent QUOTA_EXHAUSTED_DAILY or BILLING_QUOTA_ERROR without infinite retries while preserving validated batches', async () => {
+    const buffer = await buildLargeMultiChapterPdf(4);
+    const extracted = await extractPdfFromBuffer(buffer, 'Daily_Quota_Stop.pdf');
+    const origFetch = globalThis.fetch;
+
+    try {
+      const { mockFetch } = makeMockFetchForPages(extracted.pages);
+      let generateCalls = 0;
+
+      globalThis.fetch = async (url, init) => {
+        const body = JSON.parse(init.body);
+        if (body.action === 'generate_chunk') {
+          generateCalls += 1;
+          if (generateCalls >= 2) {
+            return new Response(
+              JSON.stringify({
+                ok: false,
+                code: 'QUOTA_EXHAUSTED_DAILY',
+                retryable: false,
+                message: 'Gemini API daily request quota exhausted (20 requests/day limit).',
+              }),
+              { status: 429, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+        }
+        return mockFetch(url, init);
+      };
+
+      const partial = await generateAiQuizFromPages(extracted.pages, {
+        pdfId: 'pdf_daily_stop',
+        totalPdfPages: 4,
+        pageStatuses: extracted.pageStatuses,
+        questionCount: 20,
+        questionTypes: ['mcq', 'match', 'true_false'],
+        difficulty: 'very_hard',
+        retryDelayMs: 5,
+      });
+
+      // Exactly 1 batch succeeded, Batch #2 stopped immediately on permanent failure (never retried 4x!)
+      expect(generateCalls).toBe(2);
+      expect(partial.questions.length).toBeGreaterThanOrEqual(5);
+      expect(partial.isPartial).toBe(true);
+      expect(partial.shortfallReason).toContain('daily request quota exhausted');
+      const saved = await getGenerationSession(partial.sessionId);
+      expect(saved?.collectedQuestions).toHaveLength(partial.questions.length);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

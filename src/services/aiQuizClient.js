@@ -16,7 +16,32 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+const NON_RETRYABLE_CODES = new Set([
+  'AUTH_ERROR',
+  'INVALID_TYPES',
+  'MODEL_UNAVAILABLE',
+  'QUOTA_EXHAUSTED_DAILY',
+  'BILLING_QUOTA_ERROR',
+]);
+
+export function isPermanentQuotaFailure(err) {
+  if (!err) return false;
+  if (err.retryable === false && err.code && NON_RETRYABLE_CODES.has(err.code)) return true;
+  return NON_RETRYABLE_CODES.has(err.code || '') || err.status === 401 || err.status === 402;
+}
+
+function isRateLimitCode(code) {
+  return (
+    code === 'RATE_LIMIT' ||
+    code === 'RATE_LIMIT_RPM' ||
+    code === 'RATE_LIMIT_TPM'
+  );
+}
+
 function isRetryableClientError(err) {
+  if (isPermanentQuotaFailure(err) || err?.retryable === false) {
+    return false;
+  }
   const code = err?.code || err?.cause?.code || '';
   const status = err?.status || 0;
   return (
@@ -24,7 +49,7 @@ function isRetryableClientError(err) {
     status === 503 ||
     status === 504 ||
     status === 502 ||
-    code === 'RATE_LIMIT' ||
+    isRateLimitCode(code) ||
     code === 'SERVICE_UNAVAILABLE' ||
     code === 'TIMEOUT' ||
     code === 'MALFORMED_JSON' ||
@@ -123,6 +148,8 @@ async function postApiWithTimeout(payload, timeoutMs = 58000) {
       const err = new Error(data?.message || `AI generation failed (HTTP ${res.status}).`);
       err.code = data?.code || 'API_ERROR';
       err.status = res.status;
+      err.retryable = typeof data?.retryable === 'boolean' ? data.retryable : undefined;
+      err.retryAfterMs = data?.retryAfterMs ?? null;
       throw err;
     }
     return data;
@@ -149,16 +176,23 @@ async function postWithRetry(
       return await postApiWithTimeout(payload);
     } catch (err) {
       lastErr = err;
-      const isRateLimit = err?.status === 429 || err?.code === 'RATE_LIMIT';
+      const isRateLimit =
+        !isPermanentQuotaFailure(err) &&
+        err?.retryable !== false &&
+        (err?.status === 429 || isRateLimitCode(err?.code));
       const effectiveLimit = isRateLimit ? maxAllowed : maxRetries;
       if (attempt < effectiveLimit && isRetryableClientError(err)) {
+        const parsedHint =
+          typeof err?.retryAfterMs === 'number' && err.retryAfterMs > 0 && err.retryAfterMs <= 25000
+            ? err.retryAfterMs
+            : null;
         const delay = isRateLimit
           ? IS_VITEST
             ? retryDelayMs
-            : Math.min(18000, 4000 * Math.pow(2, attempt))
+            : Math.min(18000, parsedHint || 4000 * Math.pow(2, attempt))
           : retryDelayMs * Math.pow(2, attempt);
         if (isRateLimit && typeof onRateLimit === 'function') {
-          onRateLimit(delay, attempt + 1);
+          onRateLimit(delay, attempt + 1, err?.code);
         }
         await sleep(delay);
         continue;
@@ -516,6 +550,7 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
   let discardedByVerification = resumeSession?.discardedByVerification || 0;
   const maxBatches = Math.max(12, Math.ceil(questionCount / 3) + allChunks.length * 2);
   let lastTransientError = null;
+  let permanentStopError = null;
 
   while (collected.length < questionCount && batchNumber < maxBatches) {
     if (rpmCooldownActive && !IS_VITEST && retryDelayMs > 50) {
@@ -618,16 +653,17 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
           // Non-fatal
         }
 
-        // If fatal auth/config error, abort immediately with context
-        if (
-          effectiveErr?.status === 401 ||
-          effectiveErr?.code === 'AUTH_ERROR' ||
-          effectiveErr?.code === 'INVALID_TYPES'
-        ) {
-          const authErr = new Error(effectiveErr.message);
-          authErr.code = effectiveErr.code;
-          authErr.sessionId = sessionId;
-          throw authErr;
+        // Permanent quota/billing/auth errors stop immediately (never loop) while preserving any already-validated batches
+        if (isPermanentQuotaFailure(effectiveErr)) {
+          permanentStopError = effectiveErr;
+          if (collected.length > 0) {
+            break;
+          }
+          const stopErr = new Error(effectiveErr.message);
+          stopErr.code = effectiveErr.code;
+          stopErr.retryable = false;
+          stopErr.sessionId = sessionId;
+          throw stopErr;
         }
 
         consecutiveEmptyBatches += 1;
@@ -698,6 +734,15 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
         // Strict rule: do NOT treat generated answers as verified merely because verification API failed
         verifiedBatch = [];
         lastTransientError = verifyErr;
+        if (isPermanentQuotaFailure(verifyErr)) {
+          permanentStopError = verifyErr;
+          if (collected.length > 0) break;
+          const stopErr = new Error(verifyErr.message);
+          stopErr.code = verifyErr.code;
+          stopErr.retryable = false;
+          stopErr.sessionId = sessionId;
+          throw stopErr;
+        }
       }
     }
 
@@ -751,7 +796,9 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
   let shortfallReason = null;
 
   if (isPartial) {
-    if (lastTransientError && consecutiveEmptyBatches >= 3) {
+    if (permanentStopError) {
+      shortfallReason = `${permanentStopError.message} (${finalQuestions.length}/${questionCount} validated questions saved and resumable.)`;
+    } else if (lastTransientError && consecutiveEmptyBatches >= 3) {
       shortfallReason = `Generation paused at ${finalQuestions.length}/${questionCount} validated questions due to upstream API limits (${lastTransientError.message}). Your validated progress is saved and can be resumed.`;
     } else {
       shortfallReason = `The uploaded PDF (${coverageManifest.analyzedPagesCount} analyzed pages, ${knowledgeFacts.length} indexed study facts) did not contain enough distinct non-overlapping material for ${questionCount} validated "${difficulty}" questions without duplicating or lowering quality.`;
