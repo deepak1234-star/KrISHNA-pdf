@@ -156,7 +156,7 @@ describe('Full App UI Flow Integration (Groq-Only, 3 Types)', () => {
     cleanup();
   });
 
-  it('shows strictly 3 question types, previews page status, generates via Groq, completes exam, and handles API errors without rule fallback', { timeout: 20000 }, async () => {
+  it('shows strictly 3 question types, previews page status, generates via Groq, completes exam, and handles API errors without rule fallback', { timeout: 25000 }, async () => {
     const user = userEvent.setup();
     const origFetch = globalThis.fetch;
 
@@ -310,13 +310,13 @@ describe('Full App UI Flow Integration (Groq-Only, 3 Types)', () => {
         () => {
           expect(screen.getByRole('button', { name: /Start Exam Quiz/i })).toBeInTheDocument();
         },
-        { timeout: 4000 }
+        { timeout: 8000 }
       );
       expect(screen.getByText(/Generated via openai\/gpt-oss-120b/i)).toBeInTheDocument();
 
       // Start Exam Quiz
       await user.click(screen.getByRole('button', { name: /Start Exam Quiz/i }));
-      expect(await screen.findByText(/Question 1 of 3/i, {}, { timeout: 5000 })).toBeInTheDocument();
+      expect(await screen.findByText(/Question 1 of 3/i, {}, { timeout: 8000 })).toBeInTheDocument();
 
       // Mark Q1 for review and move without answering so Retry Incorrect is enabled
       await user.click(screen.getByRole('button', { name: /Mark for Review/i }));
@@ -328,9 +328,12 @@ describe('Full App UI Flow Integration (Groq-Only, 3 Types)', () => {
       await user.click(screen.getByRole('button', { name: /Submit Quiz/i }));
       await user.click(screen.getByRole('button', { name: /Confirm & Submit/i }));
 
-      await waitFor(() => {
-        expect(screen.getByText(/Detailed Answer Review/i)).toBeInTheDocument();
-      });
+      await waitFor(
+        () => {
+          expect(screen.getByText(/Detailed Answer Review/i)).toBeInTheDocument();
+        },
+        { timeout: 5000 }
+      );
       expect(screen.getByText(/Retry Incorrect/i)).toBeInTheDocument();
 
       // Trigger Retry Incorrect

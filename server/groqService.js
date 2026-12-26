@@ -263,7 +263,16 @@ export function classifyGroqError(err) {
         'Groq API authentication failed. Please verify GROQ_API_KEY in your server environment variables.',
     };
   }
-  if (status === 402 || /billing|credit|spend limit|plan limit|organization.*disabled/i.test(rawMsg)) {
+  const billingCheckText = rawMsg.replace(/https?:\/\/console\.groq\.com\/settings\/billing/gi, '');
+  const isExplicitRateLimit =
+    /rate_limit_exceeded|\b(rpm|tpm|rpd|tpd|requests per minute|tokens per minute|requests per day|tokens per day)\b/i.test(
+      rawMsg
+    );
+  if (
+    status === 402 ||
+    (!isExplicitRateLimit &&
+      /billing|credit|spend limit|plan limit|organization.*disabled/i.test(billingCheckText))
+  ) {
     return {
       status: 429,
       code: 'BILLING_QUOTA_ERROR',
@@ -302,7 +311,7 @@ export function classifyGroqError(err) {
       };
     }
 
-    const isTpm = /\b(tpm|tokens per minute|otpm|itpm|token)\b/i.test(rawMsg);
+    const isTpm = /\b(tpm|tokens per minute|otpm|itpm|token|tokens)\b/i.test(rawMsg);
     if (isTpm) {
       return {
         status: 429,
@@ -321,6 +330,15 @@ export function classifyGroqError(err) {
       retryAfterMs: retryAfterMs && retryAfterMs <= 60000 ? retryAfterMs : null,
       message:
         'Groq requests-per-minute (RPM) limit reached. Applying exponential backoff before retrying.',
+    };
+  }
+  if (/json_validate_failed|failed to validate json|failed to generate json/i.test(rawMsg)) {
+    return {
+      status: 502,
+      code: 'MALFORMED_JSON',
+      retryable: true,
+      retryAfterMs: null,
+      message: 'Groq returned malformed JSON. Retrying cleanly.',
     };
   }
   if (status === 404 || /model_not_found|does not exist|decommissioned|not supported/i.test(rawMsg)) {
@@ -436,7 +454,7 @@ async function callGroqChatOnce({
   // Fallback automatically to universal json_object if a user configures a model that lacks json_schema support
   if (res.status === 400 && jsonSchema) {
     const errPreview = await res.clone().text().catch(() => '');
-    if (/json_schema|response_format|structured/i.test(errPreview)) {
+    if (/json_schema|response_format|structured|json_validate_failed|failed to validate json|schema/i.test(errPreview)) {
       res = await fetch(`${GROQ_API_BASE}/chat/completions`, {
         method: 'POST',
         headers: {

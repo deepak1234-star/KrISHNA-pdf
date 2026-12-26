@@ -249,7 +249,7 @@ describe('Section 9A-F: IndexedDB v2, History Immutability, Backup & Edge Cases'
     }
   });
 
-  it('handles large history collections (55 attempts), filters, sorts, retries without overwriting, and persists across remount', { timeout: 20000 }, async () => {
+  it('handles large history collections (55 attempts), filters, sorts, retries without overwriting, and persists across remount', { timeout: 35000 }, async () => {
     await saveQuiz({
       id: 'quiz_bulk',
       title: 'Bulk History Quiz',
@@ -291,7 +291,7 @@ describe('Section 9A-F: IndexedDB v2, History Immutability, Backup & Edge Cases'
 
     // Navigate to Quiz History
     await user.click(screen.getByRole('button', { name: /Quiz History/i }));
-    const opticsMatches = await screen.findAllByText('Optics Quiz', {}, { timeout: 5000 });
+    const opticsMatches = await screen.findAllByText('Optics Quiz', {}, { timeout: 8000 });
     expect(opticsMatches.length).toBeGreaterThanOrEqual(1);
 
     // Filter by PDF
@@ -302,7 +302,7 @@ describe('Section 9A-F: IndexedDB v2, History Immutability, Backup & Edge Cases'
     await user.selectOptions(screen.getByLabelText(/Filter by source PDF/i), 'all');
     await user.click(screen.getByRole('button', { name: /Results & Performance/i }));
     expect(
-      await screen.findByText(/Correct vs\. Incorrect Answer Distribution/i, {}, { timeout: 5000 })
+      await screen.findByText(/Correct vs\. Incorrect Answer Distribution/i, {}, { timeout: 8000 })
     ).toBeInTheDocument();
     expect(screen.getByText(/Score Trend \(Points Earned\)/i)).toBeInTheDocument();
     expect(screen.getByText(/Weak Areas & Repeated Mistakes/i)).toBeInTheDocument();

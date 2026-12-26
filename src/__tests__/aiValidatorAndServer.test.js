@@ -273,11 +273,12 @@ describe('Chunking, Grading & Server Endpoint Validation', () => {
 
     const tpm = classifyGroqError({
       status: 429,
-      message: 'Rate limit reached for model on tokens per minute (TPM): Limit 8000, Used 7900. Please try again in 3.2s.',
+      message:
+        'Rate limit reached for model `openai/gpt-oss-120b` in organization `org_123` on tokens per minute (TPM): Limit 8000, Used 6943, Requested 1713. Please try again in 4.92s. Need more tokens? Upgrade to Dev Tier today at https://console.groq.com/settings/billing',
     });
     expect(tpm.code).toBe('RATE_LIMIT_TPM');
     expect(tpm.retryable).toBe(true);
-    expect(tpm.retryAfterMs).toBe(3200);
+    expect(tpm.retryAfterMs).toBe(4920);
 
     const daily = classifyGroqError({
       status: 429,
