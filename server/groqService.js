@@ -807,11 +807,11 @@ export async function verifyQuestionsWithGroq({
   }));
 
   const diffAuditInstruction = targetDifficulty
-    ? `3. Mark matchesDifficulty=true ONLY if the question matches "${targetDifficulty}" complexity:
-   - easy: basic understanding and direct facts.
-   - medium: conceptual understanding and comparisons.
-   - hard: analytical and multi-concept reasoning.
-   - very_hard: multi-statement evaluation, subtle inference, exception analysis, complex matching, or high-discrimination analytical True/False.`
+    ? `3. Mark matchesDifficulty=true when the item satisfies "${targetDifficulty}" complexity calibrated by question type:
+   - easy: basic understanding and direct facts across mcq, match, and true_false.
+   - medium: conceptual understanding, cause-effect, or comparisons across mcq, match, and true_false.
+   - hard: for "mcq", analytical, comparative, scenario-based, or multi-concept reasoning (reject purely trivial single-fact recall like "What year was X founded?"); for "match", 3+ meaningful distinct source-supported pairs across concepts/mechanisms/dates; for "true_false", precise comparative, chronological, quantitative, or conditional statement.
+   - very_hard: for "mcq", multi-statement evaluation, Assertion/Reason, subtle inference, exception analysis, or high-discrimination analytical questions (reject simple 1-step recall); for "match", 4+ distinct conceptual/analytical pairs; for "true_false", high-discrimination conditional, causal, or exception statement.`
     : '3. Set matchesDifficulty=true if the question matches its requestedDifficulty.';
 
   const systemPrompt = `You are an independent exam fact-checker and difficulty auditor.
