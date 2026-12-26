@@ -128,7 +128,7 @@ export function meetsDifficultyStandard(question, targetDifficulty) {
 }
 
 /**
- * Validate and normalize a single candidate question produced by Gemini.
+ * Validate and normalize a single candidate question produced by Groq AI.
  * Strictly supports only: mcq, match, true_false.
  */
 export function validateQuestionCandidate(raw, pages = [], targetDifficulty = null, pdfId = null) {
@@ -180,7 +180,7 @@ export function validateQuestionCandidate(raw, pages = [], targetDifficulty = nu
     pdfId: pdfId || raw.pdfId || null,
     sourcePage,
     sourceExcerpt,
-    generatedBy: 'gemini',
+    generatedBy: 'groq',
   };
 
   if (type === 'mcq') {
@@ -288,7 +288,7 @@ export function validateQuestionCandidate(raw, pages = [], targetDifficulty = nu
 }
 
 /**
- * Validate a batch of raw Gemini questions and deduplicate against existing/excluded signatures.
+ * Validate a batch of raw Groq AI questions and deduplicate against existing/excluded signatures.
  */
 export function validateAndDeduplicateQuestions(
   rawQuestions,

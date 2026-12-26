@@ -1,14 +1,5 @@
 import { AlertTriangle, Menu, ShieldCheck, Sparkles, X } from 'lucide-react';
-import { useEffect, useState } from 'react';
-import AnalyticsView from './components/AnalyticsView.jsx';
-import BackupImportModal from './components/BackupModal.jsx';
-import DashboardView from './components/DashboardView.jsx';
-import MyQuizzesView from './components/MyQuizzesView.jsx';
-import PdfLibraryView from './components/PdfLibraryView.jsx';
-import QuizGeneratorView from './components/QuizGeneratorView.jsx';
-import QuizHistoryView from './components/QuizHistoryView.jsx';
-import QuizRunnerView from './components/QuizRunnerView.jsx';
-import ResultsReviewView from './components/ResultsReviewView.jsx';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import Sidebar from './components/Sidebar.jsx';
 import { gradeQuizAttempt } from './engine/grader.js';
 import { extractKnowledgeBase } from './engine/textAnalysis.js';
@@ -35,9 +26,18 @@ import {
   savePdf,
   saveQuiz,
 } from './services/db.js';
-import { extractPdfFromFile } from './services/pdfExtractor.js';
 import { clearActiveSession, createActiveSession, loadActiveSession, saveActiveSession } from './utils/examSession.js';
 import { downloadJsonFile } from './utils/formatters.js';
+
+const AnalyticsView = lazy(() => import('./components/AnalyticsView.jsx'));
+const BackupImportModal = lazy(() => import('./components/BackupModal.jsx'));
+const DashboardView = lazy(() => import('./components/DashboardView.jsx'));
+const MyQuizzesView = lazy(() => import('./components/MyQuizzesView.jsx'));
+const PdfLibraryView = lazy(() => import('./components/PdfLibraryView.jsx'));
+const QuizGeneratorView = lazy(() => import('./components/QuizGeneratorView.jsx'));
+const QuizHistoryView = lazy(() => import('./components/QuizHistoryView.jsx'));
+const QuizRunnerView = lazy(() => import('./components/QuizRunnerView.jsx'));
+const ResultsReviewView = lazy(() => import('./components/ResultsReviewView.jsx'));
 
 export default function App() {
   const [activeView, setActiveView] = useState('dashboard');
@@ -128,6 +128,20 @@ export default function App() {
 
   const handleUploadPdf = async (file, extractionOptions = {}) => {
     setUploadError(null);
+    const cachedDuplicate = pdfs.find(
+      (p) =>
+        p.name === file?.name &&
+        p.fileSize === file?.size &&
+        Array.isArray(p.pages) &&
+        p.pages.length > 0 &&
+        !extractionOptions?.forceReprocess
+    );
+    if (cachedDuplicate) {
+      setSelectedPdfId(cachedDuplicate.id);
+      showToast(`Using already extracted PDF "${cachedDuplicate.name}".`);
+      return cachedDuplicate;
+    }
+
     setExtractingState({
       active: true,
       fileName: file.name,
@@ -137,6 +151,7 @@ export default function App() {
     });
 
     try {
+      const { extractPdfFromFile } = await import('./services/pdfExtractor.js');
       const extracted = await extractPdfFromFile(
         file,
         (prog) => {
@@ -155,7 +170,7 @@ export default function App() {
         setUploadError({
           title: `No Extractable Text Recovered from "${file.name}"`,
           message:
-            'None of the pages yielded readable text via native PDF extraction or OCR. Ensure the scan is legible, enable Gemini Vision for visual/table pages, or review the PDF manually.',
+            'None of the pages yielded readable text via native PDF extraction or OCR. Ensure the scan is legible, enable Groq Vision for visual/table pages, or review the PDF manually.',
         });
         return null;
       }
@@ -253,7 +268,7 @@ export default function App() {
       },
       message: resumeSession
         ? `Resuming generation session (${resumeSession.collectedQuestions?.length || 0}/${questionCount} ready)...`
-        : 'Starting full PDF analysis & iterative batch generation with Gemini AI...',
+        : 'Starting full PDF analysis & iterative batch generation with Groq AI...',
     });
 
     try {
@@ -284,7 +299,7 @@ export default function App() {
         const msg =
           output.shortfallReason ||
           (output.warnings && output.warnings[0]) ||
-          'Gemini could not extract enough verifiable questions from this PDF for the selected settings.';
+          'Groq AI could not extract enough verifiable questions from this PDF for the selected settings.';
         return {
           quiz: null,
           warnings: output.warnings,
@@ -303,7 +318,7 @@ export default function App() {
           questionTypes: effectiveTypes,
           difficulty,
           engineMode: 'ai',
-          model: output.model || aiStatus.model || 'gemini-3.5-flash',
+          model: output.model || aiStatus.model || 'openai/gpt-oss-120b',
           coverageManifest: output.coverageManifest,
         },
         questions: output.questions,
@@ -329,7 +344,7 @@ export default function App() {
       }
 
       setQuizzes((prev) => [quizRecord, ...prev]);
-      showToast(`Generated ${quizRecord.questions.length} Gemini AI question(s).`);
+      showToast(`Generated ${quizRecord.questions.length} Groq AI question(s).`);
       return {
         quiz: quizRecord,
         warnings: output.warnings,
@@ -340,7 +355,7 @@ export default function App() {
         .then((list) => setGenerationSessions(list))
         .catch(() => {});
       return {
-        error: err.message || 'Gemini AI generation failed.',
+        error: err.message || 'Groq AI generation failed.',
         sessionId: err.sessionId || null,
       };
     } finally {
@@ -356,7 +371,7 @@ export default function App() {
       setGenerationSessions((prev) => prev.filter((s) => s.id !== sessionId));
     }
     setQuizzes((prev) => [quizRecord, ...prev]);
-    showToast(`Saved ${quizRecord.questions.length} validated Gemini AI question(s).`);
+    showToast(`Saved ${quizRecord.questions.length} validated Groq AI question(s).`);
     return quizRecord;
   };
 
@@ -636,12 +651,12 @@ export default function App() {
             {aiStatus.aiConfigured ? (
               <span className="hidden items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-3 py-1 text-xs font-medium text-indigo-700 sm:inline-flex">
                 <Sparkles className="h-3.5 w-3.5" />
-                Gemini AI Ready ({aiStatus.model})
+                Groq AI Ready ({aiStatus.model})
               </span>
             ) : (
               <span className="hidden items-center gap-1.5 rounded-full border border-amber-200 bg-amber-50 px-3 py-1 text-xs font-medium text-amber-800 sm:inline-flex">
                 <ShieldCheck className="h-3.5 w-3.5" />
-                Gemini Server Key Required
+                Groq Server Key Required
               </span>
             )}
           </div>
@@ -673,104 +688,116 @@ export default function App() {
             <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
               Loading your local study library...
             </div>
-          ) : activeRunner ? (
-            <QuizRunnerView
-              session={activeRunner}
-              onSubmit={handleSubmitQuiz}
-              onCancel={() => {
-                clearActiveSession();
-                setActiveRunner(null);
-              }}
-            />
-          ) : reviewState ? (
-            <ResultsReviewView
-              attempt={reviewState.attempt}
-              initialFocus={reviewState.focus}
-              onRetryIncorrect={handleRetryIncorrect}
-              onRetakeQuiz={handleRetakeFullQuiz}
-              onBackToHistory={() => {
-                setReviewState(null);
-                setActiveView('history');
-              }}
-            />
-          ) : activeView === 'dashboard' ? (
-            <DashboardView
-              pdfs={pdfs}
-              quizzes={quizzes}
-              attempts={attempts}
-              onNavigate={navigate}
-              onStartQuiz={handleStartQuiz}
-              onOpenGeneratorWithPdf={(pdfId) => {
-                setSelectedPdfId(pdfId);
-                setActiveView('generator');
-              }}
-              onViewAttempt={(att) => setReviewState({ attempt: att, focus: 'summary' })}
-              onExportBackup={handleExportBackup}
-              onImportBackup={handleRequestImportBackup}
-            />
-          ) : activeView === 'library' ? (
-            <PdfLibraryView
-              pdfs={pdfs}
-              onUploadPdf={handleUploadPdf}
-              onDeletePdf={handleDeletePdf}
-              onGenerateFromPdf={(pdfId) => {
-                setSelectedPdfId(pdfId);
-                setActiveView('generator');
-              }}
-              extractingState={extractingState}
-              uploadError={uploadError}
-              clearUploadError={() => setUploadError(null)}
-              aiConfigured={aiStatus.aiConfigured}
-            />
-          ) : activeView === 'generator' ? (
-            <QuizGeneratorView
-              pdfs={pdfs}
-              selectedPdfId={selectedPdfId}
-              onSelectPdfId={setSelectedPdfId}
-              onUploadPdf={handleUploadPdf}
-              onGenerateQuiz={handleGenerateQuiz}
-              onAcceptPartialQuiz={handleAcceptPartialQuiz}
-              onDiscardGenerationSession={handleDiscardGenerationSession}
-              generationSessions={generationSessions}
-              onStartQuiz={handleStartQuiz}
-              onNavigateLibrary={() => setActiveView('library')}
-              aiStatus={aiStatus}
-              aiGenerating={aiGenerating}
-              aiProgress={aiProgress}
-            />
-          ) : activeView === 'quizzes' ? (
-            <MyQuizzesView
-              quizzes={quizzes}
-              pdfs={pdfs}
-              onStartQuiz={handleStartQuiz}
-              onRegenerateQuiz={handleRegenerateQuiz}
-              onDeleteQuiz={handleDeleteQuiz}
-              onNavigateGenerator={() => setActiveView('generator')}
-            />
-          ) : activeView === 'history' ? (
-            <QuizHistoryView
-              attempts={attempts}
-              onViewAttempt={(att, focus = 'summary') => setReviewState({ attempt: att, focus })}
-              onRetryIncorrect={handleRetryIncorrect}
-              onRetakeQuiz={handleRetakeFullQuiz}
-              onDeleteAttempt={handleDeleteAttempt}
-              onClearAllHistory={handleClearAllHistory}
-              onExportBackup={handleExportBackup}
-              onRequestImportBackup={handleRequestImportBackup}
-            />
           ) : (
-            <AnalyticsView attempts={attempts} />
+            <Suspense
+              fallback={
+                <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
+                  Loading workspace...
+                </div>
+              }
+            >
+              {activeRunner ? (
+                <QuizRunnerView
+                  session={activeRunner}
+                  onSubmit={handleSubmitQuiz}
+                  onCancel={() => {
+                    clearActiveSession();
+                    setActiveRunner(null);
+                  }}
+                />
+              ) : reviewState ? (
+                <ResultsReviewView
+                  attempt={reviewState.attempt}
+                  initialFocus={reviewState.focus}
+                  onRetryIncorrect={handleRetryIncorrect}
+                  onRetakeQuiz={handleRetakeFullQuiz}
+                  onBackToHistory={() => {
+                    setReviewState(null);
+                    setActiveView('history');
+                  }}
+                />
+              ) : activeView === 'dashboard' ? (
+                <DashboardView
+                  pdfs={pdfs}
+                  quizzes={quizzes}
+                  attempts={attempts}
+                  onNavigate={navigate}
+                  onStartQuiz={handleStartQuiz}
+                  onOpenGeneratorWithPdf={(pdfId) => {
+                    setSelectedPdfId(pdfId);
+                    setActiveView('generator');
+                  }}
+                  onViewAttempt={(att) => setReviewState({ attempt: att, focus: 'summary' })}
+                  onExportBackup={handleExportBackup}
+                  onImportBackup={handleRequestImportBackup}
+                />
+              ) : activeView === 'library' ? (
+                <PdfLibraryView
+                  pdfs={pdfs}
+                  onUploadPdf={handleUploadPdf}
+                  onDeletePdf={handleDeletePdf}
+                  onGenerateFromPdf={(pdfId) => {
+                    setSelectedPdfId(pdfId);
+                    setActiveView('generator');
+                  }}
+                  extractingState={extractingState}
+                  uploadError={uploadError}
+                  clearUploadError={() => setUploadError(null)}
+                  aiConfigured={aiStatus.aiConfigured}
+                />
+              ) : activeView === 'generator' ? (
+                <QuizGeneratorView
+                  pdfs={pdfs}
+                  selectedPdfId={selectedPdfId}
+                  onSelectPdfId={setSelectedPdfId}
+                  onUploadPdf={handleUploadPdf}
+                  onGenerateQuiz={handleGenerateQuiz}
+                  onAcceptPartialQuiz={handleAcceptPartialQuiz}
+                  onDiscardGenerationSession={handleDiscardGenerationSession}
+                  generationSessions={generationSessions}
+                  onStartQuiz={handleStartQuiz}
+                  onNavigateLibrary={() => setActiveView('library')}
+                  aiStatus={aiStatus}
+                  aiGenerating={aiGenerating}
+                  aiProgress={aiProgress}
+                />
+              ) : activeView === 'quizzes' ? (
+                <MyQuizzesView
+                  quizzes={quizzes}
+                  pdfs={pdfs}
+                  onStartQuiz={handleStartQuiz}
+                  onRegenerateQuiz={handleRegenerateQuiz}
+                  onDeleteQuiz={handleDeleteQuiz}
+                  onNavigateGenerator={() => setActiveView('generator')}
+                />
+              ) : activeView === 'history' ? (
+                <QuizHistoryView
+                  attempts={attempts}
+                  onViewAttempt={(att, focus = 'summary') => setReviewState({ attempt: att, focus })}
+                  onRetryIncorrect={handleRetryIncorrect}
+                  onRetakeQuiz={handleRetakeFullQuiz}
+                  onDeleteAttempt={handleDeleteAttempt}
+                  onClearAllHistory={handleClearAllHistory}
+                  onExportBackup={handleExportBackup}
+                  onRequestImportBackup={handleRequestImportBackup}
+                />
+              ) : (
+                <AnalyticsView attempts={attempts} />
+              )}
+            </Suspense>
           )}
         </main>
       </div>
 
       {pendingImport && (
-        <BackupImportModal
-          preview={pendingImport.preview}
-          fileName={pendingImport.fileName}
-          onConfirm={handleConfirmImportModal}
-          onCancel={handleCancelImportModal}
-        />
+        <Suspense fallback={null}>
+          <BackupImportModal
+            preview={pendingImport.preview}
+            fileName={pendingImport.fileName}
+            onConfirm={handleConfirmImportModal}
+            onCancel={handleCancelImportModal}
+          />
+        </Suspense>
       )}
 
       {/* Simple Toast Notification */}

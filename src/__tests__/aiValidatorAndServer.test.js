@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { POST as extractVisualHandler } from '../../api/extract-visual.js';
 import { POST as generateQuizHandler } from '../../api/generate-quiz.js';
 import { GET as healthHandler } from '../../api/health.js';
-import { classifyGeminiError } from '../../server/geminiService.js';
+import { classifyGroqError } from '../../server/groqService.js';
 import {
   ALLOWED_QUESTION_TYPES,
   isExcerptGrounded,
@@ -186,14 +186,15 @@ describe('Chunking, Grading & Server Endpoint Validation', () => {
     ).toBe(false);
   });
 
-  it('enforces allowed types, handles missing API key, bad JSON, and visual extraction errors in Vercel endpoints', async () => {
-    const prevKey = process.env.GEMINI_API_KEY;
-    delete process.env.GEMINI_API_KEY;
+  it('enforces allowed types, handles missing API key, bad JSON, payload caps, and visual extraction errors in Vercel endpoints', async () => {
+    const prevKey = process.env.GROQ_API_KEY;
+    delete process.env.GROQ_API_KEY;
 
     try {
       const healthRes = await healthHandler();
       const healthJson = await healthRes.json();
       expect(healthJson.ok).toBe(true);
+      expect(healthJson.provider).toBe('groq');
       expect(healthJson.aiConfigured).toBe(false);
 
       const badJsonReq = new Request('http://localhost/api/generate-quiz', {
@@ -244,42 +245,55 @@ describe('Chunking, Grading & Server Endpoint Validation', () => {
       });
       const noKeyVisualRes = await extractVisualHandler(noKeyVisualReq);
       expect(noKeyVisualRes.status).toBe(401);
+
+      const oversizedReq = new Request('http://localhost/api/generate-quiz', {
+        method: 'POST',
+        body: JSON.stringify({
+          pages: [{ pageNumber: 1, text: 'A'.repeat(29000) }],
+          questionTypes: ['mcq'],
+        }),
+      });
+      const oversizedRes = await generateQuizHandler(oversizedReq);
+      expect(oversizedRes.status).toBe(413);
+      const oversizedJson = await oversizedRes.json();
+      expect(oversizedJson.code).toBe('TOKEN_LIMIT');
     } finally {
-      if (prevKey !== undefined) process.env.GEMINI_API_KEY = prevKey;
+      if (prevKey !== undefined) process.env.GROQ_API_KEY = prevKey;
     }
   });
 
-  it('classifies RPM, TPM, daily quota, and billing errors separately and redacts leaked API keys', () => {
-    const rpm = classifyGeminiError({
+  it('classifies RPM, TPM, daily quota, and billing errors separately and redacts leaked Groq API keys', () => {
+    const rpm = classifyGroqError({
       status: 429,
-      message: 'Quota exceeded for RequestsPerMinute. Please retry in 12.5s.',
+      message: 'Rate limit reached for requests per minute (RPM). Please try again in 12.5s.',
     });
     expect(rpm.code).toBe('RATE_LIMIT_RPM');
     expect(rpm.retryable).toBe(true);
     expect(rpm.retryAfterMs).toBe(12500);
 
-    const tpm = classifyGeminiError({
+    const tpm = classifyGroqError({
       status: 429,
-      message: 'Quota exceeded for metric: TokensPerMinute limit exceeded.',
+      message: 'Rate limit reached for model on tokens per minute (TPM): Limit 8000, Used 7900. Please try again in 3.2s.',
     });
     expect(tpm.code).toBe('RATE_LIMIT_TPM');
     expect(tpm.retryable).toBe(true);
+    expect(tpm.retryAfterMs).toBe(3200);
 
-    const daily = classifyGeminiError({
+    const daily = classifyGroqError({
       status: 429,
       message:
-        'Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20, GenerateRequestsPerDayPerProjectPerModel-FreeTier. Please retry in 16h16m32s.',
+        'Rate limit reached for requests per day (RPD): Limit 100, Used 100. Please try again in 4h15m10s.',
     });
     expect(daily.code).toBe('QUOTA_EXHAUSTED_DAILY');
     expect(daily.retryable).toBe(false);
-    expect(daily.message).toContain('20 requests/day');
+    expect(daily.message).toContain('daily quota');
 
-    const billing = classifyGeminiError({
-      status: 429,
-      message: 'Quota exceeded, limit: 0, billing is not enabled for this project. Key AQ.Ab8RN6FakeSecretKey123',
+    const billing = classifyGroqError({
+      status: 402,
+      message: 'Organization spend limit reached for this account. Key gsk_FakeSecretKey123456',
     });
     expect(billing.code).toBe('BILLING_QUOTA_ERROR');
     expect(billing.retryable).toBe(false);
-    expect(billing.message).not.toContain('AQ.Ab8RN6');
+    expect(billing.message).not.toContain('gsk_FakeSecretKey');
   });
 });

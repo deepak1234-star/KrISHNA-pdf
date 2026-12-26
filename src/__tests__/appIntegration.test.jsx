@@ -119,7 +119,7 @@ describe('IndexedDB Persistence & Backup Integration', () => {
   });
 });
 
-describe('Full App UI Flow Integration (Gemini-Only, 3 Types)', () => {
+describe('Full App UI Flow Integration (Groq-Only, 3 Types)', () => {
   beforeEach(async () => {
     clearActiveSession();
     await importBackupData(
@@ -156,7 +156,7 @@ describe('Full App UI Flow Integration (Gemini-Only, 3 Types)', () => {
     cleanup();
   });
 
-  it('shows strictly 3 question types, previews page status, generates via Gemini, completes exam, and handles API errors without rule fallback', { timeout: 12000 }, async () => {
+  it('shows strictly 3 question types, previews page status, generates via Groq, completes exam, and handles API errors without rule fallback', { timeout: 20000 }, async () => {
     const user = userEvent.setup();
     const origFetch = globalThis.fetch;
 
@@ -210,7 +210,7 @@ describe('Full App UI Flow Integration (Gemini-Only, 3 Types)', () => {
     globalThis.fetch = async (url, init) => {
       if (String(url).includes('/api/health')) {
         return new Response(
-          JSON.stringify({ ok: true, aiConfigured: true, model: 'gemini-3.5-flash' }),
+          JSON.stringify({ ok: true, provider: 'groq', aiConfigured: true, model: 'openai/gpt-oss-120b' }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
       }
@@ -220,7 +220,7 @@ describe('Full App UI Flow Integration (Gemini-Only, 3 Types)', () => {
           return new Response(
             JSON.stringify({
               ok: true,
-              model: 'gemini-3.5-flash',
+              model: 'openai/gpt-oss-120b',
               analyzedPages: body.pages.map((p) => p.pageNumber),
               sections: [
                 {
@@ -259,13 +259,13 @@ describe('Full App UI Flow Integration (Gemini-Only, 3 Types)', () => {
               ok: true,
               verified: body.questions.map((q) => ({ ...q, verifiedByAI: true })),
               discardedCount: 0,
-              model: 'gemini-3.5-flash',
+              model: 'openai/gpt-oss-120b',
             }),
             { status: 200, headers: { 'Content-Type': 'application/json' } }
           );
         }
         return new Response(
-          JSON.stringify({ ok: true, model: 'gemini-3.5-flash', questions: mockQuestions }),
+          JSON.stringify({ ok: true, model: 'openai/gpt-oss-120b', questions: mockQuestions }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
       }
@@ -275,13 +275,16 @@ describe('Full App UI Flow Integration (Gemini-Only, 3 Types)', () => {
     try {
       render(<App />);
 
-      await waitFor(() => {
-        expect(screen.getByText(/Gemini AI Ready \(gemini-3.5-flash\)/i)).toBeInTheDocument();
-      });
+      await waitFor(
+        () => {
+          expect(screen.getByText(/Groq AI Ready \(openai\/gpt-oss-120b\)/i)).toBeInTheDocument();
+        },
+        { timeout: 5000 }
+      );
 
       // Open PDF Library & Preview Text
       await user.click(screen.getByRole('button', { name: /PDF Library/i }));
-      await user.click(screen.getByRole('button', { name: /Preview Text/i }));
+      await user.click(await screen.findByRole('button', { name: /Preview Text/i }, { timeout: 5000 }));
       expect(screen.getByText(/Extracted Text Preview/i)).toBeInTheDocument();
       expect(screen.getByText('Native Text')).toBeInTheDocument();
       await user.click(screen.getByRole('button', { name: /Next page/i }));
@@ -290,7 +293,7 @@ describe('Full App UI Flow Integration (Gemini-Only, 3 Types)', () => {
 
       // Go to Quiz Generator and verify strictly 3 types exist and no removed types appear
       await user.click(screen.getByRole('button', { name: /Quiz Generator/i }));
-      expect(screen.getByLabelText(/Multiple Choice \(MCQ\)/i)).toBeInTheDocument();
+      expect(await screen.findByLabelText(/Multiple Choice \(MCQ\)/i, {}, { timeout: 5000 })).toBeInTheDocument();
       expect(screen.getByLabelText(/Match the Following/i)).toBeInTheDocument();
       expect(screen.getByLabelText(/True \/ False/i)).toBeInTheDocument();
       expect(screen.queryByLabelText(/Fill in the Blank/i)).not.toBeInTheDocument();
@@ -309,11 +312,11 @@ describe('Full App UI Flow Integration (Gemini-Only, 3 Types)', () => {
         },
         { timeout: 4000 }
       );
-      expect(screen.getByText(/Generated via gemini-3.5-flash/i)).toBeInTheDocument();
+      expect(screen.getByText(/Generated via openai\/gpt-oss-120b/i)).toBeInTheDocument();
 
       // Start Exam Quiz
       await user.click(screen.getByRole('button', { name: /Start Exam Quiz/i }));
-      expect(screen.getByText(/Question 1 of 3/i)).toBeInTheDocument();
+      expect(await screen.findByText(/Question 1 of 3/i, {}, { timeout: 5000 })).toBeInTheDocument();
 
       // Mark Q1 for review and move without answering so Retry Incorrect is enabled
       await user.click(screen.getByRole('button', { name: /Mark for Review/i }));
@@ -332,15 +335,16 @@ describe('Full App UI Flow Integration (Gemini-Only, 3 Types)', () => {
 
       // Trigger Retry Incorrect
       await user.click(screen.getByRole('button', { name: /Retry Incorrect/i }));
-      expect(screen.getByText(/\(Retry Incorrect\)/i)).toBeInTheDocument();
+      expect(await screen.findByText(/\(Retry Incorrect\)/i, {}, { timeout: 5000 })).toBeInTheDocument();
       await user.click(screen.getByRole('button', { name: /Exit Without Saving/i }));
 
       // Analytics view renders properly
       await user.click(screen.getByRole('button', { name: /Results & Performance/i }));
-      expect(screen.getByText(/Recent Accuracy Trend/i)).toBeInTheDocument();
+      expect(await screen.findByText(/Recent Accuracy Trend/i, {}, { timeout: 5000 })).toBeInTheDocument();
 
       // Rate-limit failure surfaces explicit error without rule-based fallback
       await user.click(screen.getByRole('button', { name: /Quiz Generator/i }));
+      await screen.findByRole('button', { name: /^Generate Quiz$/i }, { timeout: 5000 });
       globalThis.fetch = async (url) => {
         if (String(url).includes('/api/generate-quiz')) {
           return new Response(

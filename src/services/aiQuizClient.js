@@ -59,7 +59,7 @@ function isRetryableClientError(err) {
 }
 
 /**
- * Fetch server-side Gemini availability & configured model (never exposes API key).
+ * Fetch server-side Groq availability & configured model (never exposes API key).
  */
 export async function fetchAiStatus() {
   try {
@@ -143,34 +143,47 @@ export function buildFourSectionChunks(pages) {
   const totalChars = nonEmptyPages.reduce((sum, p) => sum + p.text.trim().length, 0);
   const avgPageChars = Math.ceil(totalChars / nonEmptyPages.length);
   const targetChars = Math.min(
-    14000,
-    Math.max(8500, Math.ceil(totalChars / 4) + avgPageChars + 200)
+    12500,
+    Math.max(6000, Math.ceil(totalChars / 4) + avgPageChars + 300)
   );
   return buildOverlappingPageChunks(nonEmptyPages, targetChars);
 }
 
 const activeGenerationKeys = new Set();
-let geminiSchedulerChain = Promise.resolve();
+let aiSchedulerChain = Promise.resolve();
 let lastScheduledCallAt = 0;
+let dynamicNextAllowedAt = 0;
 
-async function scheduleGeminiCall(fn, minSpacingMs = 0) {
+async function scheduleAiCall(fn, minSpacingMs = 0) {
   const run = async () => {
-    if (minSpacingMs > 0 && lastScheduledCallAt > 0) {
-      const waitMs = minSpacingMs - (Date.now() - lastScheduledCallAt);
-      if (waitMs > 0) await sleep(waitMs);
+    const now = Date.now();
+    const spacingTarget = minSpacingMs > 0 && lastScheduledCallAt > 0 ? lastScheduledCallAt + minSpacingMs : 0;
+    const waitTarget = Math.max(spacingTarget, dynamicNextAllowedAt);
+    if (waitTarget > now) {
+      await sleep(waitTarget - now);
     }
     try {
-      return await fn();
+      const result = await fn();
+      // Proactive free-tier TPM/RPM pacing using Groq response rate-limit headers
+      const rl = result?.rateLimit;
+      if (rl && !IS_VITEST) {
+        if (rl.remainingRequests !== null && rl.remainingRequests <= 1 && rl.resetRequestsMs > 0) {
+          dynamicNextAllowedAt = Date.now() + Math.min(25000, rl.resetRequestsMs);
+        } else if (rl.remainingTokens !== null && rl.remainingTokens < 2600 && rl.resetTokensMs > 0) {
+          dynamicNextAllowedAt = Date.now() + Math.min(25000, rl.resetTokensMs);
+        }
+      }
+      return result;
     } finally {
       lastScheduledCallAt = Date.now();
     }
   };
-  const next = geminiSchedulerChain.then(run, run);
-  geminiSchedulerChain = next.catch(() => {});
+  const next = aiSchedulerChain.then(run, run);
+  aiSchedulerChain = next.catch(() => {});
   return next;
 }
 
-async function postApiWithTimeout(payload, timeoutMs = 58000) {
+async function postApiWithTimeout(payload, timeoutMs = 48000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -192,7 +205,7 @@ async function postApiWithTimeout(payload, timeoutMs = 58000) {
     return data;
   } catch (err) {
     if (err?.name === 'AbortError') {
-      const timeoutErr = new Error('Request timed out while waiting for Gemini AI.');
+      const timeoutErr = new Error('Request timed out while waiting for Groq AI.');
       timeoutErr.code = 'TIMEOUT';
       throw timeoutErr;
     }
@@ -215,7 +228,7 @@ async function postWithRetry(
   const maxAllowed = Math.max(maxRetries, IS_VITEST ? maxRetries : 3);
   for (let attempt = 0; attempt <= maxAllowed; attempt++) {
     try {
-      return await scheduleGeminiCall(() => postApiWithTimeout(payload), minSpacingMs);
+      return await scheduleAiCall(() => postApiWithTimeout(payload), minSpacingMs);
     } catch (err) {
       lastErr = err;
       const isRateLimit =
@@ -299,7 +312,9 @@ async function analyzeChunkRecursively(chunkPages, chunkIdx, totalChunks, model,
 function buildCoverageManifest({ totalPages, pageStatuses = [], analyzedPageSet }) {
   const safeTotal = Math.max(totalPages || 0, pageStatuses.length);
   const ocrPagesCount = pageStatuses.filter((s) => s.method === 'ocr').length;
-  const visionPagesCount = pageStatuses.filter((s) => s.method === 'gemini_vision').length;
+  const visionPagesCount = pageStatuses.filter(
+    (s) => s.method === 'ai_vision' || s.method === 'gemini_vision'
+  ).length;
   const nativePagesCount = pageStatuses.filter((s) => s.method === 'native').length;
   const failedPages = pageStatuses.filter((s) => s.method === 'failed').map((s) => s.pageNumber);
   const readablePagesCount = Math.max(0, safeTotal - failedPages.length);
@@ -356,7 +371,7 @@ function pickUncoveredFactsForChunk(knowledgeFacts, chunkPages, collectedQuestio
 }
 
 /**
- * Full-document Gemini quiz pipeline:
+ * Full-document Groq AI quiz pipeline:
  * Stage A -> Page extraction (caller passes pages + pdfMeta)
  * Stage B -> Overlapping chunk analysis of EVERY readable page
  * Stage C -> Document-level structured Knowledge Index cached in IndexedDB
@@ -437,7 +452,7 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
         phase: 'rate_limit_wait',
         batchNumber: currentBatchRef,
         validCount: collected.length,
-        message: `Gemini API rate-limit window reached; waiting ${Math.round(delayMs / 1000)}s before retrying cleanly...`,
+        message: `Groq free-tier rate limit reached; waiting ${Math.round(delayMs / 1000)}s before continuing cleanly...`,
       });
     },
   };
@@ -640,8 +655,8 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
     const chunkPages = allChunks[chunkIdx];
     const uncoveredFacts = pickUncoveredFactsForChunk(knowledgeFacts, chunkPages, collected);
 
-    // Target 5-10 questions per batch (adaptive smaller batch if remaining <= 4 or after truncation)
-    let batchTarget = remaining >= 5 ? Math.min(8, remaining + 1) : Math.min(6, remaining + 2);
+    // Target 5-7 questions per batch for Groq free-tier output token budgets
+    let batchTarget = remaining >= 5 ? Math.min(7, remaining + 1) : Math.min(6, remaining + 2);
     batchNumber += 1;
     currentBatchRef = batchNumber;
 
@@ -751,7 +766,7 @@ export async function generateAiQuizFromPages(pages, options = {}, onProgress = 
           if (collected.length > 0) {
             break;
           }
-          const wrapped = new Error(effectiveErr.message || 'Gemini AI batch generation failed.');
+          const wrapped = new Error(effectiveErr.message || 'Groq AI batch generation failed.');
           wrapped.code = effectiveErr.code || 'BATCH_FAILED';
           wrapped.sessionId = sessionId;
           throw wrapped;

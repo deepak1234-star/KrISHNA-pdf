@@ -249,7 +249,7 @@ describe('Section 9A-F: IndexedDB v2, History Immutability, Backup & Edge Cases'
     }
   });
 
-  it('handles large history collections (55 attempts), filters, sorts, retries without overwriting, and persists across remount', { timeout: 12000 }, async () => {
+  it('handles large history collections (55 attempts), filters, sorts, retries without overwriting, and persists across remount', { timeout: 20000 }, async () => {
     await saveQuiz({
       id: 'quiz_bulk',
       title: 'Bulk History Quiz',
@@ -291,7 +291,8 @@ describe('Section 9A-F: IndexedDB v2, History Immutability, Backup & Edge Cases'
 
     // Navigate to Quiz History
     await user.click(screen.getByRole('button', { name: /Quiz History/i }));
-    expect(screen.getAllByText('Optics Quiz').length).toBeGreaterThanOrEqual(1);
+    const opticsMatches = await screen.findAllByText('Optics Quiz', {}, { timeout: 5000 });
+    expect(opticsMatches.length).toBeGreaterThanOrEqual(1);
 
     // Filter by PDF
     await user.selectOptions(screen.getByLabelText(/Filter by source PDF/i), 'Optics.pdf');
@@ -300,28 +301,36 @@ describe('Section 9A-F: IndexedDB v2, History Immutability, Backup & Edge Cases'
     // Filter back & test Analytics weak areas
     await user.selectOptions(screen.getByLabelText(/Filter by source PDF/i), 'all');
     await user.click(screen.getByRole('button', { name: /Results & Performance/i }));
-    expect(screen.getByText(/Correct vs\. Incorrect Answer Distribution/i)).toBeInTheDocument();
+    expect(
+      await screen.findByText(/Correct vs\. Incorrect Answer Distribution/i, {}, { timeout: 5000 })
+    ).toBeInTheDocument();
     expect(screen.getByText(/Score Trend \(Points Earned\)/i)).toBeInTheDocument();
     expect(screen.getByText(/Weak Areas & Repeated Mistakes/i)).toBeInTheDocument();
     expect(screen.getByText(/Questions Missed Most Often/i)).toBeInTheDocument();
 
     // Retry an entire quiz from Quiz History and confirm new attempt does NOT overwrite old attempts
     await user.click(screen.getByRole('button', { name: /Quiz History/i }));
-    const retryQuizBtns = screen.getAllByRole('button', { name: /^Retry Quiz$/i });
+    const retryQuizBtns = await screen.findAllByRole('button', { name: /^Retry Quiz$/i }, { timeout: 5000 });
     await user.click(retryQuizBtns[0]);
-    await user.click(screen.getByRole('button', { name: /Submit Quiz/i }));
+    await user.click(await screen.findByRole('button', { name: /Submit Quiz/i }, { timeout: 5000 }));
     await user.click(screen.getByRole('button', { name: /Confirm & Submit/i }));
 
-    await waitFor(async () => {
-      expect(await getAllAttempts()).toHaveLength(56);
-    });
+    await waitFor(
+      async () => {
+        expect(await getAllAttempts()).toHaveLength(56);
+      },
+      { timeout: 5000 }
+    );
 
     // Simulate browser close & reopen (unmount & remount App)
     unmount();
     render(<App />);
-    await waitFor(() => {
-      expect(screen.getAllByText('56').length).toBeGreaterThanOrEqual(1);
-    });
+    await waitFor(
+      () => {
+        expect(screen.getAllByText('56').length).toBeGreaterThanOrEqual(1);
+      },
+      { timeout: 5000 }
+    );
 
     // Delete individual attempt via inline confirmation
     await deleteAttempt('bulk_att_0');

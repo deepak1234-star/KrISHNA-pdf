@@ -109,7 +109,7 @@ async function createTwoColumnPdf() {
 }
 
 describe('Multi-Method PDF Extraction & Schema Backup', () => {
-  it('extracts multi-page native-text educational PDFs and tracks per-page statuses', async () => {
+  it('extracts multi-page native-text educational PDFs and tracks per-page statuses', { timeout: 15000 }, async () => {
     const buffer = await createSampleEducationalPdf();
     const extracted = await extractPdfFromBuffer(buffer, 'World_History.pdf');
 

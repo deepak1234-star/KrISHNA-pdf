@@ -61,7 +61,7 @@ export default function DashboardView({
               PDF-to-Quiz Study Dashboard
             </h1>
             <p className="mt-1 text-sm text-slate-600">
-              Upload educational PDFs, preview extracted text, and generate exam-style questions offline using rule-based analysis.
+              Upload educational PDFs, preview extracted text, and generate exam-style questions powered by Groq AI.
             </p>
           </div>
           <div className="flex flex-wrap gap-2.5">

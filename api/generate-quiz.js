@@ -1,10 +1,29 @@
 import { metric } from '@vercel/functions';
 import {
-  analyzeChunkWithGemini,
-  generateChunkWithGemini,
-  verifyQuestionsWithGemini,
-} from '../server/geminiService.js';
+  analyzeChunkWithGroq,
+  generateChunkWithGroq,
+  redactSecrets,
+  verifyQuestionsWithGroq,
+} from '../server/groqService.js';
 import { ALLOWED_QUESTION_TYPES } from '../server/questionValidator.js';
+
+const MAX_REQUEST_CHARS = 28000;
+const INSTANCE_RPM_WINDOW_MS = 60000;
+const INSTANCE_MAX_REQUESTS = 35;
+const recentRequestTimestamps = [];
+
+function checkAbuseRateLimit() {
+  if (process.env.VITEST) return false;
+  const now = Date.now();
+  while (recentRequestTimestamps.length > 0 && now - recentRequestTimestamps[0] > INSTANCE_RPM_WINDOW_MS) {
+    recentRequestTimestamps.shift();
+  }
+  if (recentRequestTimestamps.length >= INSTANCE_MAX_REQUESTS) {
+    return true;
+  }
+  recentRequestTimestamps.push(now);
+  return false;
+}
 
 export async function POST(request) {
   const startedAt = performance.now();
@@ -12,6 +31,20 @@ export async function POST(request) {
   let action = 'generate_chunk';
 
   try {
+    if (checkAbuseRateLimit()) {
+      outcome = 'rate_limited';
+      return Response.json(
+        {
+          ok: false,
+          code: 'RATE_LIMIT_RPM',
+          retryable: true,
+          retryAfterMs: 12000,
+          message: 'Too many requests in a short window. Waiting briefly before retrying.',
+        },
+        { status: 429 }
+      );
+    }
+
     let body;
     try {
       body = await request.json();
@@ -30,8 +63,8 @@ export async function POST(request) {
     } else {
       action = 'generate_chunk';
     }
-    const pages = Array.isArray(body?.pages) ? body.pages : [];
 
+    const pages = Array.isArray(body?.pages) ? body.pages : [];
     if (pages.length === 0) {
       outcome = 'bad_request';
       return Response.json(
@@ -40,8 +73,25 @@ export async function POST(request) {
       );
     }
 
+    const totalPayloadChars = pages.reduce(
+      (sum, p) => sum + (typeof p?.text === 'string' ? p.text.length : 0),
+      0
+    );
+    if (totalPayloadChars > MAX_REQUEST_CHARS) {
+      outcome = 'bad_request';
+      return Response.json(
+        {
+          ok: false,
+          code: 'TOKEN_LIMIT',
+          retryable: false,
+          message: 'Section payload exceeds free-tier size cap and will be split into smaller chunks.',
+        },
+        { status: 413 }
+      );
+    }
+
     if (action === 'analyze_chunk') {
-      const result = await analyzeChunkWithGemini({
+      const result = await analyzeChunkWithGroq({
         pages,
         chunkIndex: Number.parseInt(body?.chunkIndex, 10) || 1,
         totalChunks: Number.parseInt(body?.totalChunks, 10) || 1,
@@ -61,7 +111,7 @@ export async function POST(request) {
       const targetDifficulty = ['easy', 'medium', 'hard', 'very_hard'].includes(body?.difficulty)
         ? body.difficulty
         : null;
-      const result = await verifyQuestionsWithGemini({
+      const result = await verifyQuestionsWithGroq({
         questions,
         pages,
         targetDifficulty,
@@ -77,8 +127,11 @@ export async function POST(request) {
     }
 
     const parsedCount = Number.parseInt(body?.questionCount, 10);
-    const questionCount = Number.isInteger(parsedCount) && parsedCount > 0 ? parsedCount : 5;
-    const requestedTypes = Array.isArray(body?.questionTypes) ? body.questionTypes : ALLOWED_QUESTION_TYPES;
+    const questionCount =
+      Number.isInteger(parsedCount) && parsedCount > 0 ? Math.min(12, parsedCount) : 5;
+    const requestedTypes = Array.isArray(body?.questionTypes)
+      ? body.questionTypes
+      : ALLOWED_QUESTION_TYPES;
     const questionTypes = requestedTypes.filter((t) => ALLOWED_QUESTION_TYPES.includes(t));
 
     if (questionTypes.length === 0) {
@@ -98,7 +151,7 @@ export async function POST(request) {
       : 'medium';
 
     const parsedBatchNum = Number.parseInt(body?.batchNumber, 10);
-    const result = await generateChunkWithGemini({
+    const result = await generateChunkWithGroq({
       pages,
       pdfId: body?.pdfId || null,
       questionCount,
@@ -120,10 +173,7 @@ export async function POST(request) {
     return Response.json({ ok: true, ...result });
   } catch (err) {
     outcome = 'error';
-    const safeMsg = String(err?.message || 'Internal error generating AI quiz.').replace(
-      /AQ\.[A-Za-z0-9._-]+|AIza[A-Za-z0-9_-]{10,}/g,
-      '[REDACTED]'
-    );
+    const safeMsg = redactSecrets(err?.message || 'Internal error generating AI quiz.');
     console.error(`[api/generate-quiz:${action}]`, err?.code || 'ERR', safeMsg);
 
     const status = err?.status && err.status >= 400 && err.status < 600 ? err.status : 500;

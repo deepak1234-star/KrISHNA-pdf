@@ -378,10 +378,12 @@ async function runTesseractWithWorker(worker, imageDataUrl) {
   return (result?.data?.text || '').replace(/\r\n/g, '\n').trim();
 }
 
+const MAX_FREE_TIER_PDF_BYTES = 25 * 1024 * 1024;
+
 /**
- * Send a rendered page PNG to the server-side Gemini Vision endpoint for visual/table/diagram extraction.
+ * Send a rendered page PNG to the server-side Groq Vision endpoint for visual/table/diagram extraction.
  */
-export async function extractPageWithGeminiVision(imageDataUrl, pageNumber) {
+export async function extractPageWithAiVision(imageDataUrl, pageNumber) {
   const base64 = imageDataUrl.includes(',') ? imageDataUrl.split(',')[1] : imageDataUrl;
   const res = await fetch('/api/extract-visual', {
     method: 'POST',
@@ -394,7 +396,7 @@ export async function extractPageWithGeminiVision(imageDataUrl, pageNumber) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data?.ok) {
-    throw new Error(data?.message || `Gemini Vision extraction failed (HTTP ${res.status}).`);
+    throw new Error(data?.message || `AI Vision extraction failed (HTTP ${res.status}).`);
   }
   return (data.text || '').trim();
 }
@@ -403,7 +405,7 @@ export async function extractPageWithGeminiVision(imageDataUrl, pageNumber) {
  * Multi-method PDF extraction:
  * 1. PDF.js layout-aware native text extraction (columns, headings, tables).
  * 2. Tesseract.js OCR fallback per scanned/image-only page.
- * 3. Optional Gemini Vision extraction for scanned/visual/table pages.
+ * 3. Optional Groq Vision extraction for scanned/visual/table pages.
  * Preserves per-page statuses so failures or OCR pages are never silently ignored.
  */
 export async function extractPdfFromBuffer(
@@ -414,10 +416,12 @@ export async function extractPdfFromBuffer(
 ) {
   const {
     enableOcr = true,
+    useAiVision = false,
     useGeminiVision = false,
     ocrRunner = null,
     visionRunner = null,
   } = options;
+  const enableVision = Boolean(useAiVision || useGeminiVision);
 
   let pdfDoc;
   try {
@@ -527,7 +531,7 @@ export async function extractPdfFromBuffer(
       let recovered = false;
       let pageImageUrl = null;
 
-      if (enableOcr || useGeminiVision) {
+      if (enableOcr || enableVision) {
         try {
           pageImageUrl = await renderPdfPageToDataUrl(pdfPages[idx], 2.0);
         } catch (renderErr) {
@@ -555,19 +559,19 @@ export async function extractPdfFromBuffer(
         }
       }
 
-      if (useGeminiVision && (pageImageUrl || visionRunner)) {
+      if (enableVision && (pageImageUrl || visionRunner)) {
         if (typeof onProgress === 'function') {
           onProgress({
             phase: 'vision',
             currentPage: pageNumber,
             totalPages: pageCount,
-            message: `Analyzing visual/scanned page ${pageNumber} of ${pageCount} with Gemini Vision...`,
+            message: `Analyzing visual/scanned page ${pageNumber} of ${pageCount} with Groq AI Vision...`,
           });
         }
         try {
           const visionText = visionRunner
             ? await visionRunner(pageImageUrl, pageNumber)
-            : await extractPageWithGeminiVision(pageImageUrl, pageNumber);
+            : await extractPageWithAiVision(pageImageUrl, pageNumber);
           const vAlpha = (visionText.match(/[a-zA-Z]/g) || []).length;
           if (vAlpha >= 20) {
             const combined = text && !visionText.includes(text) ? `${text}\n\n${visionText}` : visionText;
@@ -576,16 +580,16 @@ export async function extractPdfFromBuffer(
               pageNumber,
               text: combined,
               headings,
-              method: 'gemini_vision',
+              method: 'ai_vision',
               wordCount: words.length,
             });
             pageStatuses.push({
               pageNumber,
-              method: 'gemini_vision',
+              method: 'ai_vision',
               status: 'vision_completed',
               wordCount: words.length,
               charCount: combined.length,
-              message: 'Extracted visual/table/scanned content using Gemini Vision.',
+              message: 'Extracted visual/table/scanned content using Groq AI Vision.',
             });
             recovered = true;
           }
@@ -687,7 +691,9 @@ export async function extractPdfFromBuffer(
 
   const nativePagesCount = pageStatuses.filter((s) => s.method === 'native').length;
   const ocrPagesCount = pageStatuses.filter((s) => s.method === 'ocr').length;
-  const visionPagesCount = pageStatuses.filter((s) => s.method === 'gemini_vision').length;
+  const visionPagesCount = pageStatuses.filter(
+    (s) => s.method === 'ai_vision' || s.method === 'gemini_vision'
+  ).length;
   const processedPagesCount = nativePagesCount + ocrPagesCount + visionPagesCount;
   const failedPagesCount = pageStatuses.length - processedPagesCount;
 
@@ -732,6 +738,11 @@ export async function extractPdfFromFile(file, onProgress = null, options = {}) 
     file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
   if (!isPdfType) {
     throw new Error(`"${file.name}" is not a PDF file. Please upload a .pdf document.`);
+  }
+  if (typeof file.size === 'number' && file.size > MAX_FREE_TIER_PDF_BYTES) {
+    throw new Error(
+      `"${file.name}" exceeds the 25 MB browser processing limit. Split oversized PDFs to stay within free-tier quotas.`
+    );
   }
 
   const buffer = await file.arrayBuffer();

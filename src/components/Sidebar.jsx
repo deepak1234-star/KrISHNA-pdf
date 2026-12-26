@@ -42,7 +42,7 @@ export default function Sidebar({ activeView, onNavigate, mobileOpen, onCloseMob
             </div>
             <div>
               <div className="text-sm font-bold tracking-tight text-slate-900">QuizForge PDF</div>
-              <div className="text-[11px] font-medium text-slate-500">Gemini AI Exam Builder</div>
+              <div className="text-[11px] font-medium text-slate-500">Groq AI Exam Builder</div>
             </div>
           </div>
           <button
@@ -104,10 +104,10 @@ export default function Sidebar({ activeView, onNavigate, mobileOpen, onCloseMob
           <div className="rounded-lg border border-indigo-200 bg-indigo-50/70 p-3">
             <div className="flex items-center gap-2 text-xs font-semibold text-indigo-900">
               <ShieldCheck className="h-4 w-4 shrink-0 text-indigo-600" />
-              Gemini AI + Local IndexedDB
+              Groq AI + Local IndexedDB
             </div>
             <p className="mt-1 text-[11px] leading-relaxed text-indigo-800">
-              Server-side Gemini API keeps keys private, with PDF.js + Tesseract OCR and local IndexedDB history.
+              Server-side Groq API keeps keys private, with PDF.js + Tesseract OCR and local IndexedDB history.
             </p>
           </div>
         </div>

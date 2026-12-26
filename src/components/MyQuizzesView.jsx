@@ -99,8 +99,8 @@ export default function MyQuizzesView({
                     </span>
                   </div>
                   <p className="mt-1 text-xs text-slate-500">
-                    Source: {quiz.pdfName} • {quiz.questions.length} question(s) • Gemini AI (
-                    {quiz.config?.model || 'gemini'})
+                    Source: {quiz.pdfName} • {quiz.questions.length} question(s) • Groq AI (
+                    {quiz.config?.model || 'openai/gpt-oss-120b'})
                   </p>
 
                   <div className="mt-3 flex flex-wrap gap-1.5">

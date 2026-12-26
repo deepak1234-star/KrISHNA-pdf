@@ -18,7 +18,8 @@ import { formatBytes, formatDate } from '../utils/formatters.js';
 const METHOD_BADGE = {
   native: { label: 'Native Text', classes: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
   ocr: { label: 'Tesseract OCR', classes: 'bg-sky-50 text-sky-700 border-sky-200' },
-  gemini_vision: { label: 'Gemini Vision', classes: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+  ai_vision: { label: 'AI Vision', classes: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+  gemini_vision: { label: 'AI Vision', classes: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
   failed: { label: 'Needs Review', classes: 'bg-amber-50 text-amber-800 border-amber-200' },
 };
 
@@ -35,7 +36,7 @@ export default function PdfLibraryView({
   const fileInputRef = useRef(null);
   const [dragActive, setDragActive] = useState(false);
   const [enableOcr, setEnableOcr] = useState(true);
-  const [useGeminiVision, setUseGeminiVision] = useState(false);
+  const [useAiVision, setUseAiVision] = useState(false);
   const [previewPdf, setPreviewPdf] = useState(null);
   const [previewPage, setPreviewPage] = useState(1);
   const [searchQuery, setSearchQuery] = useState('');
@@ -44,7 +45,7 @@ export default function PdfLibraryView({
     if (!fileList || fileList.length === 0) return;
     clearUploadError();
     for (const file of Array.from(fileList)) {
-      await onUploadPdf(file, { enableOcr, useGeminiVision });
+      await onUploadPdf(file, { enableOcr, useAiVision });
     }
   };
 
@@ -78,7 +79,7 @@ export default function PdfLibraryView({
         <div>
           <h1 className="text-xl font-bold text-slate-900">PDF Library</h1>
           <p className="text-sm text-slate-600">
-            Layout-aware PDF.js extraction, automatic Tesseract.js OCR for scanned pages, and optional Gemini Vision for visual tables &amp; diagrams.
+            Layout-aware PDF.js extraction, automatic Tesseract.js OCR for scanned pages, and optional Groq AI Vision for visual tables &amp; diagrams.
           </p>
         </div>
         <button
@@ -108,14 +109,14 @@ export default function PdfLibraryView({
         <label className="flex cursor-pointer items-center gap-2">
           <input
             type="checkbox"
-            checked={useGeminiVision}
+            checked={useAiVision}
             disabled={!aiConfigured}
-            onChange={(e) => setUseGeminiVision(e.target.checked)}
+            onChange={(e) => setUseAiVision(e.target.checked)}
             className="h-4 w-4 rounded border-slate-300 text-indigo-600 disabled:opacity-50"
           />
           <Sparkles className="h-4 w-4 text-indigo-600" />
           <span>
-            Use Gemini Vision on low-text/visual pages {!aiConfigured && '(Server Key Needed)'}
+            Use Groq Vision on low-text/visual pages {!aiConfigured && '(Server Key Needed)'}
           </span>
         </label>
       </div>
@@ -213,7 +214,7 @@ export default function PdfLibraryView({
           <FileText className="mx-auto h-10 w-10 text-slate-300" />
           <h2 className="mt-3 text-base font-semibold text-slate-900">Your PDF Library is empty</h2>
           <p className="mt-1 text-sm text-slate-500">
-            Upload a PDF above to extract its text and generate Gemini AI quizzes.
+            Upload a PDF above to extract its text and generate Groq AI quizzes.
           </p>
         </div>
       ) : (
@@ -221,7 +222,9 @@ export default function PdfLibraryView({
           {pdfs.map((pdf) => {
             const statuses = pdf.pageStatuses || [];
             const ocrCount = statuses.filter((s) => s.method === 'ocr').length;
-            const visionCount = statuses.filter((s) => s.method === 'gemini_vision').length;
+            const visionCount = statuses.filter(
+              (s) => s.method === 'ai_vision' || s.method === 'gemini_vision'
+            ).length;
             const failedCount =
               pdf.failedPagesCount ?? statuses.filter((s) => s.method === 'failed').length;
             const okCount = pdf.processedPagesCount ?? Math.max(0, pdf.pageCount - failedCount);
@@ -262,7 +265,7 @@ export default function PdfLibraryView({
                     )}
                     {visionCount > 0 && (
                       <span className="rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700">
-                        {visionCount} Gemini Vision page(s)
+                        {visionCount} AI Vision page(s)
                       </span>
                     )}
                     {failedCount > 0 && (

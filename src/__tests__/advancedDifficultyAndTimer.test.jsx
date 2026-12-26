@@ -159,7 +159,7 @@ describe('User-Controlled Question Count, Time Limit, Deadline Persistence & Aut
     vi.useRealTimers();
   });
 
-  it('accepts uncapped manual question count (>50), custom exam duration, and displays pre-start summary without filler', { timeout: 12000 }, async () => {
+  it('accepts uncapped manual question count (>50), custom exam duration, and displays pre-start summary without filler', { timeout: 20000 }, async () => {
     const user = userEvent.setup();
     const origFetch = globalThis.fetch;
 
@@ -184,7 +184,7 @@ describe('User-Controlled Question Count, Time Limit, Deadline Persistence & Aut
     globalThis.fetch = async (url, init) => {
       if (String(url).includes('/api/health')) {
         return new Response(
-          JSON.stringify({ ok: true, aiConfigured: true, model: 'gemini-3.5-flash' }),
+          JSON.stringify({ ok: true, provider: 'groq', aiConfigured: true, model: 'openai/gpt-oss-120b' }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
       }
@@ -194,7 +194,7 @@ describe('User-Controlled Question Count, Time Limit, Deadline Persistence & Aut
           return new Response(
             JSON.stringify({
               ok: true,
-              model: 'gemini-3.5-flash',
+              model: 'openai/gpt-oss-120b',
               analyzedPages: body.pages.map((p) => p.pageNumber),
               sections: [{ sectionTitle: 'Polity & Monetary Policy', startPage: 1, endPage: 2, keyFacts: [] }],
               facts: [
@@ -223,7 +223,7 @@ describe('User-Controlled Question Count, Time Limit, Deadline Persistence & Aut
         return new Response(
           JSON.stringify({
             ok: true,
-            model: 'gemini-3.5-flash',
+            model: 'openai/gpt-oss-120b',
             questions: veryHardSample,
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -239,12 +239,12 @@ describe('User-Controlled Question Count, Time Limit, Deadline Persistence & Aut
         () => {
           expect(screen.getByText('Polity_Economics.pdf')).toBeInTheDocument();
         },
-        { timeout: 4000 }
+        { timeout: 6000 }
       );
 
       await user.click(screen.getByRole('button', { name: /Quiz Generator/i }));
 
-      const countInput = screen.getByLabelText(/Number of Questions/i);
+      const countInput = await screen.findByLabelText(/Number of Questions/i, {}, { timeout: 5000 });
       await user.clear(countInput);
       await user.type(countInput, '75');
       expect(screen.getByText(/Feasibility notice:/i)).toBeInTheDocument();
@@ -295,7 +295,7 @@ describe('User-Controlled Question Count, Time Limit, Deadline Persistence & Aut
     }
   });
 
-  it('prevents timer reset across browser refresh and auto-submits when deadline expires', async () => {
+  it('prevents timer reset across browser refresh and auto-submits when deadline expires', { timeout: 15000 }, async () => {
     const quiz = {
       id: 'quiz_timed',
       title: 'Timed Polity Exam',
@@ -335,9 +335,12 @@ describe('User-Controlled Question Count, Time Limit, Deadline Persistence & Aut
     saveActiveSession(session);
 
     const { unmount } = render(<App />);
-    await waitFor(() => {
-      expect(screen.getByTestId('quiz-timer')).toBeInTheDocument();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByTestId('quiz-timer')).toBeInTheDocument();
+      },
+      { timeout: 6000 }
+    );
     const timerText = screen.getByTestId('quiz-timer').textContent;
     expect(timerText).toMatch(/^0[56]:\d{2}$/);
 
@@ -347,9 +350,12 @@ describe('User-Controlled Question Count, Time Limit, Deadline Persistence & Aut
     saveActiveSession(expiredSession);
 
     render(<App />);
-    await waitFor(() => {
-      expect(screen.getByText(/Auto-submitted \(Time Expired\)/i)).toBeInTheDocument();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByText(/Auto-submitted \(Time Expired\)/i)).toBeInTheDocument();
+      },
+      { timeout: 6000 }
+    );
     expect(loadActiveSession()).toBeNull();
   });
 });

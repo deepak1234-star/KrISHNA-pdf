@@ -3,19 +3,22 @@ import react from '@vitejs/plugin-react';
 import { defineConfig, loadEnv } from 'vite';
 
 /**
- * Local-dev middleware so `/api/health` and `/api/generate-quiz` run server-side
- * during `vite dev` without exposing GEMINI_API_KEY to the browser bundle.
+ * Local-dev middleware so `/api/health`, `/api/generate-quiz`, and `/api/extract-visual`
+ * run server-side during `vite dev` without exposing GROQ_API_KEY to the browser bundle.
  */
 function localVercelApiPlugin() {
   return {
     name: 'local-vercel-api-middleware',
     configureServer(server) {
       const env = loadEnv('development', process.cwd(), '');
-      if (env.GEMINI_API_KEY && !process.env.GEMINI_API_KEY) {
-        process.env.GEMINI_API_KEY = env.GEMINI_API_KEY;
+      if (env.GROQ_API_KEY && !process.env.GROQ_API_KEY) {
+        process.env.GROQ_API_KEY = env.GROQ_API_KEY;
       }
-      if (env.GEMINI_MODEL && !process.env.GEMINI_MODEL) {
-        process.env.GEMINI_MODEL = env.GEMINI_MODEL;
+      if (env.GROQ_MODEL && !process.env.GROQ_MODEL) {
+        process.env.GROQ_MODEL = env.GROQ_MODEL;
+      }
+      if (env.GROQ_VISION_MODEL && !process.env.GROQ_VISION_MODEL) {
+        process.env.GROQ_VISION_MODEL = env.GROQ_VISION_MODEL;
       }
 
       server.middlewares.use(async (req, res, next) => {
@@ -80,6 +83,19 @@ function localVercelApiPlugin() {
 
 export default defineConfig({
   plugins: [react(), tailwindcss(), localVercelApiPlugin()],
+  build: {
+    rolldownOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/pdfjs-dist')) return 'vendor-pdfjs';
+          if (id.includes('node_modules/react-dom') || id.includes('node_modules/react/')) {
+            return 'vendor-react';
+          }
+          if (id.includes('node_modules/lucide-react')) return 'vendor-icons';
+        },
+      },
+    },
+  },
   test: {
     environment: 'jsdom',
     globals: true,

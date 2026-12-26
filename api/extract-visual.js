@@ -1,5 +1,5 @@
 import { metric } from '@vercel/functions';
-import { extractVisualPageWithGemini } from '../server/geminiService.js';
+import { extractVisualPageWithGroq, redactSecrets } from '../server/groqService.js';
 
 export async function POST(request) {
   const startedAt = performance.now();
@@ -21,7 +21,7 @@ export async function POST(request) {
     const imageBase64 = body?.imageBase64;
     const mimeType = body?.mimeType || 'image/png';
 
-    const result = await extractVisualPageWithGemini({
+    const result = await extractVisualPageWithGroq({
       pageNumber,
       imageBase64,
       mimeType,
@@ -32,10 +32,7 @@ export async function POST(request) {
     return Response.json({ ok: true, ...result });
   } catch (err) {
     outcome = 'error';
-    const safeMsg = String(err?.message || 'Failed to extract visual PDF page.').replace(
-      /AQ\.[A-Za-z0-9._-]+|AIza[A-Za-z0-9_-]{10,}/g,
-      '[REDACTED]'
-    );
+    const safeMsg = redactSecrets(err?.message || 'Failed to extract visual PDF page.');
     console.error('[api/extract-visual]', err?.code || 'ERR', safeMsg);
     const status = err?.status && err.status >= 400 && err.status < 600 ? err.status : 500;
     return Response.json(

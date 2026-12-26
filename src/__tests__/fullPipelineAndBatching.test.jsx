@@ -73,7 +73,7 @@ function makeMockFetchForPages(pages, options = {}) {
         return new Response(
           JSON.stringify({
             ok: true,
-            model: 'gemini-3.5-flash',
+            model: 'openai/gpt-oss-120b',
             analyzedPages: body.pages.map((p) => p.pageNumber),
             sections: [
               {
@@ -94,7 +94,7 @@ function makeMockFetchForPages(pages, options = {}) {
         return new Response(
           JSON.stringify({
             ok: true,
-            model: 'gemini-3.5-flash',
+            model: 'openai/gpt-oss-120b',
             verified: body.questions.map((q) => ({
               ...q,
               verifiedByAI: true,
@@ -187,7 +187,7 @@ function makeMockFetchForPages(pages, options = {}) {
       }
 
       return new Response(
-        JSON.stringify({ ok: true, model: 'gemini-3.5-flash', questions: produced }),
+        JSON.stringify({ ok: true, model: 'openai/gpt-oss-120b', questions: produced }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     },
@@ -372,7 +372,7 @@ describe('Full Document Coverage, Exact Question Counts (10/20/40/50) & Batch Re
                 ok: false,
                 code: 'QUOTA_EXHAUSTED_DAILY',
                 retryable: false,
-                message: 'Gemini API daily request quota exhausted (20 requests/day limit).',
+                message: 'Groq free-tier daily quota (RPD/TPD) exhausted.',
               }),
               { status: 429, headers: { 'Content-Type': 'application/json' } }
             );
@@ -395,7 +395,7 @@ describe('Full Document Coverage, Exact Question Counts (10/20/40/50) & Batch Re
       expect(generateCalls).toBe(2);
       expect(partial.questions.length).toBeGreaterThanOrEqual(5);
       expect(partial.isPartial).toBe(true);
-      expect(partial.shortfallReason).toContain('daily request quota exhausted');
+      expect(partial.shortfallReason).toContain('daily quota');
       const saved = await getGenerationSession(partial.sessionId);
       expect(saved?.collectedQuestions).toHaveLength(partial.questions.length);
     } finally {
